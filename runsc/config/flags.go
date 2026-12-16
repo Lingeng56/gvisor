@@ -145,6 +145,7 @@ func RegisterFlags(flagSet *flag.FlagSet) {
 		"    'mount' can be 'root' or 'all'\n"+
 		"    'medium' can be 'memory', 'self' or 'dir=/abs/dir/path' in which filestore will be created\n"+
 		"    'size' optional parameter overrides default overlay upper layer size\n")
+	flagSet.Var(new(AutoTmpMountOff), "auto-tmp-mount", "automatic /tmp mount: off (default) or tmpfs (mount only if /tmp is empty or missing)")
 	flagSet.Var(hostUDSPtr(HostUDSNone), flagHostUDS, "controls permission to access host Unix-domain sockets. Values: none|open|create|all, default: none")
 	flagSet.String(flagFilestoreAdoptDir, "", "directory containing host filestore files to adopt as the sandbox's writable-layer backing files, instead of creating new anonymous ones. Files are named 'filestore-<n>' in mount order (root first). Requires restoring a state checkpoint saved with --skip-filestore-pages (experimental)")
 	flagSet.Bool(flagFilestoreCloneOnAdopt, true, "when adopting filestore artifacts (--filestore-adopt-dir), reflink-clone (FICLONE) a private copy of each artifact instead of consuming the artifact itself, keeping it a reusable read-only template. Requires a reflink-capable filesystem (e.g. XFS); false performs a consuming restore that mutates the artifacts in place (experimental)")

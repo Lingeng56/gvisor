@@ -16,6 +16,7 @@
 #include <linux/capability.h>
 #include <mqueue.h>
 #include <sched.h>
+#include <sys/mount.h>
 #include <sys/poll.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -39,6 +40,7 @@
 #include "test/util/mount_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/temp_path.h"
+#include "test/util/temp_umask.h"
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
 
@@ -325,6 +327,111 @@ TEST(MqTest, Mount) {
 
   auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
   ASSERT_NO_ERRNO(Mount("none", dir.path(), "mqueue", 0, "", 0));
+}
+
+TEST(MqTest, MountedRootAttributes) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_CHOWN)));
+
+  ScopedThread([] {
+    ASSERT_THAT(unshare(CLONE_NEWIPC), SyscallSucceeds());
+    auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+    auto mnt = ASSERT_NO_ERRNO_AND_VALUE(
+        Mount("none", dir.path(), "mqueue", 0, "", 0));
+    auto const other = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+    auto other_mnt = ASSERT_NO_ERRNO_AND_VALUE(
+        Mount("none", other.path(), "mqueue", 0, "", 0));
+    const FileDescriptor other_fd =
+        ASSERT_NO_ERRNO_AND_VALUE(Open(other.path(), O_RDONLY | O_DIRECTORY));
+
+    // Both mounts share the IPC namespace's root inode.
+    const uid_t scratch_uid = absl::GetFlag(FLAGS_scratch_uid);
+    ASSERT_THAT(chown(dir.path().c_str(), scratch_uid, -1), SyscallSucceeds());
+    EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(Stat(other.path())).st_uid,
+              scratch_uid);
+    ASSERT_THAT(fchown(other_fd.get(), geteuid(), -1), SyscallSucceeds());
+    EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(Stat(dir.path())).st_uid, geteuid());
+    ASSERT_THAT(fchmod(other_fd.get(), 0700), SyscallSucceeds());
+    EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(Stat(dir.path())).st_mode & 07777,
+              0700);
+
+    // Only the second mount becomes read-only, including for its existing FD.
+    ASSERT_THAT(mount("", other.path().c_str(), nullptr,
+                      MS_REMOUNT | MS_BIND | MS_RDONLY, nullptr),
+                SyscallSucceeds());
+    EXPECT_THAT(chmod(other.path().c_str(), 0755),
+                SyscallFailsWithErrno(EROFS));
+    EXPECT_THAT(fchmod(other_fd.get(), 0755), SyscallFailsWithErrno(EROFS));
+    EXPECT_THAT(chown(other.path().c_str(), scratch_uid, -1),
+                SyscallFailsWithErrno(EROFS));
+    EXPECT_THAT(fchown(other_fd.get(), scratch_uid, -1),
+                SyscallFailsWithErrno(EROFS));
+    EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(Stat(dir.path())).st_mode & 07777,
+              0700);
+    EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(Stat(dir.path())).st_uid, geteuid());
+    ASSERT_THAT(chmod(dir.path().c_str(), 01777), SyscallSucceeds());
+    EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(Stat(other.path())).st_mode & 07777,
+              01777);
+  });
+}
+
+TEST(MqTest, MountedRootPermissions) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
+  SKIP_IF(geteuid() != 0);
+
+  // Linux 6.16 switched mq_open to lookup_noperm (commit fa6fe07d1536).
+  // Older kernels also check search permission when looking up a queue.
+  bool check_search = false;
+  if (GvisorPlatform() == Platform::kNative) {
+    const auto version = ASSERT_NO_ERRNO_AND_VALUE(GetKernelVersion());
+    check_search =
+        version.major < 6 || (version.major == 6 && version.minor < 16);
+  }
+  ScopedThread([&] {
+    ASSERT_THAT(unshare(CLONE_NEWIPC), SyscallSucceeds());
+    auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+    auto mnt = ASSERT_NO_ERRNO_AND_VALUE(
+        Mount("none", dir.path(), "mqueue", 0, "", 0));
+    const FileDescriptor root_fd =
+        ASSERT_NO_ERRNO_AND_VALUE(Open(dir.path(), O_RDONLY | O_DIRECTORY));
+    const uid_t scratch_uid = absl::GetFlag(FLAGS_scratch_uid);
+    TempUmask mask(0);
+    PosixQueue queue = ASSERT_NO_ERRNO_AND_VALUE(
+        MqOpen(O_RDWR | O_CREAT | O_EXCL, 0644, nullptr));
+    for (mode_t mode : {0700, 0711, 0722, 01777}) {
+      ASSERT_THAT(chmod(dir.path().c_str(), mode), SyscallSucceeds());
+      ScopedThread([&] {
+        SCOPED_TRACE(absl::StrFormat("root mode %#o", mode));
+        AutoCapability fowner(CAP_FOWNER, false);
+        AutoCapability dacOverride(CAP_DAC_OVERRIDE, false);
+        AutoCapability dacReadSearch(CAP_DAC_READ_SEARCH, false);
+        ASSERT_THAT(syscall(SYS_setresuid, -1, scratch_uid, -1),
+                    SyscallSucceeds());
+        EXPECT_THAT(fchmod(root_fd.get(), 01777), SyscallFailsWithErrno(EPERM));
+
+        // A normal pathname lookup always requires search permission.
+        if (!(mode & S_IXOTH)) {
+          EXPECT_THAT(OpenAt(root_fd.get(), queue.name() + 1, O_RDONLY),
+                      PosixErrorIs(EACCES));
+        }
+        FileDescriptor existing(mq_open(queue.name(), O_RDONLY));
+        if (check_search && !(mode & S_IXOTH)) {
+          EXPECT_THAT(existing.get(), SyscallFailsWithErrno(EACCES));
+        } else {
+          EXPECT_THAT(existing.get(), SyscallSucceeds());
+        }
+
+        // Creating a queue requires both write and search permission.
+        if (mode == 01777) {
+          EXPECT_NO_ERRNO(MqOpen(O_RDONLY | O_CREAT | O_EXCL, 0600, nullptr));
+        } else {
+          EXPECT_THAT(MqOpen(O_RDONLY | O_CREAT | O_EXCL, 0600, nullptr),
+                      PosixErrorIs(EACCES));
+        }
+      });
+    }
+  });
 }
 
 // Test mounting the mqueue filesystem to several places.

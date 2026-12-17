@@ -394,6 +394,35 @@ func TestDirFDReadWrite(t *testing.T) {
 	}
 }
 
+func TestSetStatReadOnlyMount(t *testing.T) {
+	sys := newTestSystem(t, func(ctx context.Context, creds *auth.Credentials, fs *filesystem) kernfs.Inode {
+		return fs.newReadonlyDir(ctx, creds, 0755, nil)
+	})
+	defer sys.Destroy()
+	pop := sys.PathOpAtRoot("/")
+	fd, err := sys.VFS.OpenAt(sys.Ctx, sys.Creds, pop, &vfs.OpenOptions{Flags: linux.O_RDONLY})
+	if err != nil {
+		t.Fatalf("OpenAt: %v", err)
+	}
+	defer fd.DecRef(sys.Ctx)
+
+	// The inode rejects attribute changes. Even on failure, SetStat must
+	// release the mount write reference so the remount can succeed.
+	opts := vfs.SetStatOptions{Stat: linux.Statx{Mask: linux.STATX_MODE, Mode: 0700}}
+	if err := fd.SetStat(sys.Ctx, opts); !linuxerr.Equals(linuxerr.EPERM, err) {
+		t.Fatalf("SetStat on writable mount: got %v, want EPERM", err)
+	}
+	if err := sys.VFS.SetMountReadOnly(fd.Mount(), true); err != nil {
+		t.Fatalf("SetMountReadOnly: %v", err)
+	}
+	if err := sys.VFS.SetStatAt(sys.Ctx, sys.Creds, pop, &opts); !linuxerr.Equals(linuxerr.EROFS, err) {
+		t.Errorf("SetStatAt on read-only mount: got %v, want EROFS", err)
+	}
+	if err := fd.SetStat(sys.Ctx, opts); !linuxerr.Equals(linuxerr.EROFS, err) {
+		t.Errorf("SetStat on read-only mount: got %v, want EROFS", err)
+	}
+}
+
 func TestDirFDIterDirents(t *testing.T) {
 	sys := newTestSystem(t, func(ctx context.Context, creds *auth.Credentials, fs *filesystem) kernfs.Inode {
 		return fs.newReadonlyDir(ctx, creds, 0755, map[string]kernfs.Inode{

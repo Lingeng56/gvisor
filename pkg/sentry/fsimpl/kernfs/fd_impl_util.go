@@ -274,8 +274,7 @@ func (fd *GenericDirectoryFD) Stat(ctx context.Context, opts vfs.StatOptions) (l
 
 // SetStat implements vfs.FileDescriptionImpl.SetStat.
 func (fd *GenericDirectoryFD) SetStat(ctx context.Context, opts vfs.SetStatOptions) error {
-	creds := auth.CredentialsFromContext(ctx)
-	return fd.inode().SetStat(ctx, fd.filesystem(), creds, opts)
+	return fd.dentry().setStat(ctx, fd.vfsfd.Mount(), auth.CredentialsFromContext(ctx), opts)
 }
 
 // Allocate implements vfs.FileDescriptionImpl.Allocate.

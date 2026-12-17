@@ -85,7 +85,10 @@ func NewRegistryImpl(ctx context.Context, vfsObj *vfs.VirtualFilesystem, creds *
 
 // Get implements mq.RegistryImpl.Get.
 func (r *RegistryImpl) Get(ctx context.Context, name string, access mq.AccessType, block bool, flags uint32) (*vfs.FileDescription, bool, error) {
-	inode, err := r.root.Inode().(*rootInode).Lookup(ctx, name)
+	// Since Linux 6.16, mq_open looks up the name without checking search
+	// permission (ipc/mqueue.c:do_mq_open). Opening an existing queue checks
+	// the queue's permissions. New checks the directory for creation.
+	inode, err := r.root.Inode().Lookup(ctx, name)
 	if err != nil {
 		return nil, false, nil
 	}
@@ -105,7 +108,11 @@ func (r *RegistryImpl) Get(ctx context.Context, name string, access mq.AccessTyp
 // New implements mq.RegistryImpl.New.
 func (r *RegistryImpl) New(ctx context.Context, name string, q *mq.Queue, access mq.AccessType, block bool, perm linux.FileMode, flags uint32) (*vfs.FileDescription, error) {
 	root := r.root.Inode().(*rootInode)
-	qInode := r.fs.newQueueInode(ctx, auth.CredentialsFromContext(ctx), q, perm).(*queueInode)
+	creds := auth.CredentialsFromContext(ctx)
+	if err := root.CheckPermissions(ctx, creds, vfs.MayWrite|vfs.MayExec); err != nil {
+		return nil, err
+	}
+	qInode := r.fs.newQueueInode(ctx, creds, q, perm).(*queueInode)
 	err := root.Insert(name, qInode)
 	if err != nil {
 		return nil, err

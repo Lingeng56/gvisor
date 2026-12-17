@@ -74,11 +74,6 @@ func (i *rootInode) Rename(ctx context.Context, oldname, newname string, child, 
 	return linuxerr.EPERM
 }
 
-// SetStat implements kernfs.Inode.SetStat not allowing inode attributes to be changed.
-func (*rootInode) SetStat(context.Context, *vfs.Filesystem, *auth.Credentials, vfs.SetStatOptions) error {
-	return linuxerr.EPERM
-}
-
 // StatFS implements kernfs.Inode.StatFS.
 func (*rootInode) StatFS(context.Context, *vfs.Filesystem) (linux.Statfs, error) {
 	return vfs.GenericStatFS(linux.MQUEUE_MAGIC), nil

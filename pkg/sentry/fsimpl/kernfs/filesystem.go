@@ -957,20 +957,27 @@ func (fs *Filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 	return nil
 }
 
+// setStat takes a write reference on the mount used for this operation. The
+// same inode may be reachable through both writable and read-only mounts.
+func (d *Dentry) setStat(ctx context.Context, mnt *vfs.Mount, creds *auth.Credentials, opts vfs.SetStatOptions) error {
+	if opts.Stat.Mask == 0 {
+		return nil
+	}
+	if err := mnt.CheckBeginWrite(); err != nil {
+		return err
+	}
+	defer mnt.EndWrite()
+	return d.inode.SetStat(ctx, mnt.Filesystem(), creds, opts)
+}
+
 // SetStatAt implements vfs.FilesystemImpl.SetStatAt.
 func (fs *Filesystem) SetStatAt(ctx context.Context, rp *vfs.ResolvingPath, opts vfs.SetStatOptions) error {
 	fs.mu.RLock()
 	defer fs.processDeferredDecRefs(ctx)
 	d, err := fs.walkExistingLocked(ctx, rp)
-	if err != nil {
-		fs.mu.RUnlock()
-		return err
+	if err == nil {
+		err = d.setStat(ctx, rp.Mount(), rp.Credentials(), opts)
 	}
-	if opts.Stat.Mask == 0 {
-		fs.mu.RUnlock()
-		return nil
-	}
-	err = d.inode.SetStat(ctx, fs.VFSFilesystem(), rp.Credentials(), opts)
 	fs.mu.RUnlock()
 	if err != nil {
 		return err

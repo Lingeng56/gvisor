@@ -58,11 +58,26 @@ const (
 	// required before host memory pressure can trigger a kill in this sandbox.
 	DefaultHostMinSandboxBytes = 256 << 20 // 256 MiB
 
-	// DefaultKillCooldown is the grace window after sending SIGKILL to a victim
-	// during which the OOM killer waits for the dying process to release its
-	// pages before killing another process, unless memory continues climbing
-	// past the emergency threshold.
+	// DefaultKillCooldown is the base grace window after sending SIGKILL to a
+	// victim during which the OOM killer waits for the dying process to release
+	// its pages before killing another process, unless memory continues climbing
+	// past the emergency threshold. Large victims (> 1 GiB) automatically extend
+	// this grace proportionally via reclaimGracePerGiB up to maxKillReclaimGrace
+	// because MemoryFile page decommit of multi-GiB address spaces takes longer
+	// than 200ms.
 	DefaultKillCooldown = 200 * time.Millisecond
+
+	// reclaimGracePerGiB scales post-kill teardown grace for multi-GiB victims
+	// (> 1 GiB) so exiting large processes can finish releasing MemoryFile pages
+	// without causing collateral kills of small surviving daemons.
+	reclaimGracePerGiB = 150 * time.Millisecond
+
+	// maxKillReclaimGrace caps proportional post-kill reclaim grace.
+	maxKillReclaimGrace = 5 * time.Second
+
+	// largeVictimReclaimThreshold is the minimum victim RSS above which
+	// proportional teardown grace applies beyond KillCooldown.
+	largeVictimReclaimThreshold = 1 << 30 // 1 GiB
 
 	// defaultPressureDebounce bounds how often fast-path allocation pressure
 	// notifications trigger memory checks under sustained allocation storms.
@@ -370,7 +385,9 @@ type OOMKiller struct {
 	meminfoBuf        [meminfoReadBufSize]byte
 	killedVictims     map[victimKey]time.Time
 	lastKillTime      time.Time
+	lastKillCooldown  time.Duration
 	lastKillUsage     uint64
+	lastKillVictimRSS uint64
 	lastKillTrigger   pressureTrigger
 	lastKillHostUsage uint64
 	evictWaitUntil    time.Time
@@ -663,8 +680,12 @@ func (o *OOMKiller) step(now time.Time) {
 
 	// Prune expired recently-killed entries so dead ThreadGroups are never
 	// pinned in memory.
+	activeCooldown := o.lastKillCooldown
+	if activeCooldown < o.KillCooldown {
+		activeCooldown = o.KillCooldown
+	}
 	for k, killedAt := range o.killedVictims {
-		if now.Sub(killedAt) >= o.KillCooldown {
+		if now.Sub(killedAt) >= activeCooldown {
 			delete(o.killedVictims, k)
 		}
 	}
@@ -703,13 +724,21 @@ func (o *OOMKiller) step(now time.Time) {
 
 	if trigger == triggerNone {
 		o.evictWaitUntil = time.Time{}
+		if !o.lastKillTime.IsZero() && (o.lastKillVictimRSS == 0 || (o.lastKillUsage > used && (o.lastKillUsage-used) >= o.lastKillVictimRSS/2)) {
+			o.lastKillTime = time.Time{}
+			o.lastKillCooldown = 0
+			o.lastKillVictimRSS = 0
+		}
 		return
 	}
 
 	// Respect cooldown after a recent kill so the dying victim has time to tear
 	// down its address space and decommit its pages, unless pressure keeps
-	// climbing past the emergency threshold.
-	inCooldown := !o.lastKillTime.IsZero() && now.Sub(o.lastKillTime) < o.KillCooldown
+	// climbing past the emergency threshold. End cooldown early once the killed
+	// victim's pages have visibly reclaimed (usage dropped by >= half its RSS).
+	reclaimDone := o.lastKillVictimRSS > 0 && o.lastKillUsage > used && (o.lastKillUsage-used) >= o.lastKillVictimRSS/2
+	inCooldown := !o.lastKillTime.IsZero() && !reclaimDone && now.Sub(o.lastKillTime) < activeCooldown
+	escalatedInCooldown := false
 	if inCooldown {
 		escalate := false
 		if emergency {
@@ -717,12 +746,13 @@ func (o *OOMKiller) step(now time.Time) {
 			case triggerSandboxLimit:
 				escalate = used > o.lastKillUsage
 			case triggerHostPressure:
-				escalate = o.lastKillTrigger != triggerHostPressure || hostInfo.UsedBytes > o.lastKillHostUsage
+				escalate = o.lastKillTrigger != triggerHostPressure || used > o.lastKillUsage || hostInfo.UsedBytes > o.lastKillHostUsage
 			}
 		}
 		if !escalate {
 			return
 		}
+		escalatedInCooldown = true
 	}
 
 	// Anti-stampede re-check: if our host memory sample came from the rate-limit
@@ -784,6 +814,13 @@ func (o *OOMKiller) step(now time.Time) {
 		scoreTotalMem = used
 	}
 
+	var eligibleRSS uint64
+	for _, p := range procs {
+		if _, ok := BadnessScore(p, scoreTotalMem); ok {
+			eligibleRSS += p.RSSBytes
+		}
+	}
+
 	victim, score, ok := SelectVictim(procs, scoreTotalMem)
 	if !ok {
 		if o.lastNoVictimLog.IsZero() || now.Sub(o.lastNoVictimLog) >= noVictimLogInterval {
@@ -801,6 +838,19 @@ func (o *OOMKiller) step(now time.Time) {
 		return
 	}
 
+	// Guard against collateral-killing a small surviving daemon (such as an
+	// agent harness or execd helper) while a recently-killed large victim is
+	// still asynchronously decommitting MemoryFile pages. If our sandbox's own
+	// usage is not climbing and the best remaining candidate is tiny compared
+	// to the draining victim, wait for the pending reclaim to complete.
+	if !o.lastKillTime.IsZero() && !reclaimDone && o.lastKillVictimRSS > 0 && used <= o.lastKillUsage {
+		drainingUnaccounted := used > eligibleRSS && (used-eligibleRSS) >= o.lastKillVictimRSS/2
+		candidateTiny := victim.RSSBytes < o.lastKillVictimRSS/4
+		if (escalatedInCooldown || now.Sub(o.lastKillTime) < maxKillReclaimGrace) && drainingUnaccounted && candidateTiny {
+			return
+		}
+	}
+
 	// Re-check pause state right before mutating task signal state.
 	if o.isPausedFn() {
 		return
@@ -816,7 +866,9 @@ func (o *OOMKiller) step(now time.Time) {
 		hostKillsMetric.Increment()
 	}
 	o.lastKillTime = now
+	o.lastKillCooldown = effectiveKillCooldown(o.KillCooldown, victim.RSSBytes)
 	o.lastKillUsage = used
+	o.lastKillVictimRSS = victim.RSSBytes
 	o.lastKillTrigger = trigger
 	if trigger == triggerHostPressure {
 		o.lastKillHostUsage = hostInfo.UsedBytes
@@ -993,6 +1045,22 @@ func getTaskMM(t *kernel.Task) *mm.MemoryManager {
 		return nil
 	}
 	return m
+}
+
+func effectiveKillCooldown(base time.Duration, victimRSS uint64) time.Duration {
+	if victimRSS <= largeVictimReclaimThreshold {
+		return base
+	}
+	gib := victimRSS >> 30
+	scaled := base + time.Duration(gib)*reclaimGracePerGiB
+	capGrace := maxKillReclaimGrace
+	if base > capGrace {
+		capGrace = base
+	}
+	if scaled > capGrace {
+		return capGrace
+	}
+	return scaled
 }
 
 func bytesToMB(b uint64) uint64 {

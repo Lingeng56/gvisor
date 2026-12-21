@@ -1270,3 +1270,120 @@ func TestHostMeminfoFDLifecycle(t *testing.T) {
 		t.Errorf("F_GETFD after Close() err = %v, want EBADF", err)
 	}
 }
+
+func TestLargeVictimTeardownProtectsSmallDaemon(t *testing.T) {
+	const hostTotal = 128 * gb
+
+	t.Run("host_pressure skips tiny remaining daemon while 26GiB victim drains", func(t *testing.T) {
+		o := New(nil, Opts{
+			MemoryLimitBytes:    40 * gb,
+			ThresholdPct:        85,
+			HostThresholdPct:    85,
+			HostMinSandboxBytes: 256 * mb,
+			KillCooldown:        200 * time.Millisecond,
+		})
+		hostUsed := uint64(hostTotal * 86 / 100)
+		sandboxUsed := uint64(26*gb + 25*mb)
+		procs := []ProcessInfo{
+			{PID: 2, Comm: "adx-execd", RSSBytes: 25 * mb},
+			{PID: 10, Comm: "python3", RSSBytes: 26 * gb},
+		}
+		var killed []kernel.ThreadID
+		o.measureUsageFn = func() (uint64, error) { return sandboxUsed, nil }
+		o.measureHostFn = func() (HostMemInfo, error) { return makeHostMemInfo(hostTotal, hostUsed), nil }
+		o.snapshotProcsFn = func() []ProcessInfo {
+			out := make([]ProcessInfo, len(procs))
+			copy(out, procs)
+			return out
+		}
+		o.killVictimFn = func(p ProcessInfo) error {
+			killed = append(killed, p.PID)
+			return nil
+		}
+		o.tryEvictFn = func() bool { return false }
+		o.isPausedFn = func() bool { return false }
+
+		now := time.Unix(7000, 0)
+		// First check kills python3 (26 GiB).
+		o.step(now)
+		if len(killed) != 1 || killed[0] != 10 {
+			t.Fatalf("first kill = %v, want [10]", killed)
+		}
+		// python3 is now exiting (gone from live snapshot) while MemoryFile
+		// decommit of its 26 GiB is still in flight; another sandbox also pushes
+		// host memory higher into emergency (94%).
+		procs = []ProcessInfo{{PID: 2, Comm: "adx-execd", RSSBytes: 25 * mb}}
+		hostUsed = uint64(hostTotal * 94 / 100)
+
+		for _, delta := range []time.Duration{
+			250 * time.Millisecond,
+			500 * time.Millisecond,
+			1500 * time.Millisecond,
+			4000 * time.Millisecond,
+		} {
+			o.step(now.Add(delta))
+			if len(killed) != 1 {
+				t.Fatalf("collateral kill at +%v: killed=%v, want only [10]", delta, killed)
+			}
+		}
+	})
+
+	t.Run("sandbox_limit waits for large victim MemoryFile drain instead of killing tiny daemon", func(t *testing.T) {
+		o := New(nil, Opts{
+			MemoryLimitBytes: 32 * gb,
+			ThresholdPct:     85, // threshold ~27.2 GiB
+			KillCooldown:     200 * time.Millisecond,
+		})
+		sandboxUsed := uint64(28*gb + 25*mb)
+		procs := []ProcessInfo{
+			{PID: 2, Comm: "adx-execd", RSSBytes: 25 * mb},
+			{PID: 3, Comm: "claude", RSSBytes: 250 * mb},
+			{PID: 10, Comm: "python3", RSSBytes: 28 * gb},
+		}
+		var killed []kernel.ThreadID
+		o.measureUsageFn = func() (uint64, error) { return sandboxUsed, nil }
+		o.snapshotProcsFn = func() []ProcessInfo {
+			out := make([]ProcessInfo, len(procs))
+			copy(out, procs)
+			return out
+		}
+		o.killVictimFn = func(p ProcessInfo) error {
+			killed = append(killed, p.PID)
+			return nil
+		}
+		o.tryEvictFn = func() bool { return false }
+		o.isPausedFn = func() bool { return false }
+
+		now := time.Unix(7100, 0)
+		o.step(now)
+		if len(killed) != 1 || killed[0] != 10 {
+			t.Fatalf("first kill = %v, want [10]", killed)
+		}
+		// Victim exited from snapshot, but 28 GiB is still draining for ~1.5s.
+		procs = []ProcessInfo{
+			{PID: 2, Comm: "adx-execd", RSSBytes: 25 * mb},
+			{PID: 3, Comm: "claude", RSSBytes: 250 * mb},
+		}
+		for _, delta := range []time.Duration{
+			250 * time.Millisecond,
+			1000 * time.Millisecond,
+			3000 * time.Millisecond,
+		} {
+			o.step(now.Add(delta))
+			if len(killed) != 1 {
+				t.Fatalf("collateral kill during sandbox_limit drain at +%v: killed=%v, want only [10]", delta, killed)
+			}
+		}
+
+		// Once usage drops after drain and a new large hog bursts, OOM killer
+		// resumes immediately without waiting out the full 5s cap.
+		sandboxUsed = uint64(300 * mb)
+		o.step(now.Add(1500 * time.Millisecond))
+		sandboxUsed = uint64(28*gb + 300*mb)
+		procs = append(procs, ProcessInfo{PID: 20, Comm: "hog2", RSSBytes: 28 * gb})
+		o.step(now.Add(1600 * time.Millisecond))
+		if len(killed) != 2 || killed[1] != 20 {
+			t.Fatalf("second burst kill = %v, want [10 20]", killed)
+		}
+	})
+}

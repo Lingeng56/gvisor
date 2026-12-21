@@ -135,6 +135,8 @@ func RegisterFlags(flagSet *flag.FlagSet) {
 	// Flags that control sandbox runtime behavior: MM related.
 	flagSet.Bool("app-huge-pages", true, "enable use of huge pages for application memory; requires /sys/kernel/mm/transparent_hugepage/shmem_enabled = advise")
 	flagSet.Int("guest-oom-threshold-pct", 0, "percentage of the sandbox memory limit at which the in-sentry guest OOM killer activates to SIGKILL an offending guest process while protecting PID 1 and oom_score_adj=-1000 processes. 0 disables it (default); valid non-zero values are 50-99.")
+	flagSet.Int("guest-oom-host-threshold-pct", 0, "percentage of host RAM usage ((MemTotal - MemAvailable) * 100 / MemTotal) at which the in-sentry guest OOM killer activates to protect an overcommitted host while protecting PID 1 and oom_score_adj=-1000 processes. 0 disables it (default); valid non-zero values are 50-99.")
+	flagSet.Int("guest-oom-host-min-sandbox-mb", 256, "minimum memory usage in MiB this sandbox must consume before host memory pressure (--guest-oom-host-threshold-pct) can trigger a guest OOM kill in this sandbox. Prevents small or idle sandboxes from killing processes when another sandbox saturates host RAM.")
 
 	// Flags that control sandbox runtime behavior: FS related.
 	flagSet.Var(fileAccessTypePtr(FileAccessExclusive), "file-access", "specifies which filesystem validation to use for the root mount: exclusive (default), shared.")

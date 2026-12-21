@@ -7,10 +7,14 @@ package(
 
 go_library(
     name = "oomkiller",
-    srcs = ["oomkiller.go"],
+    srcs = [
+        "meminfo.go",
+        "oomkiller.go",
+    ],
     visibility = ["//:sandbox"],
     deps = [
         "//pkg/abi/linux",
+        "//pkg/fd",
         "//pkg/hostarch",
         "//pkg/log",
         "//pkg/metric",
@@ -18,6 +22,7 @@ go_library(
         "//pkg/sentry/mm",
         "//pkg/sentry/usage",
         "//pkg/sync",
+        "@org_golang_x_sys//unix:go_default_library",
     ],
 )
 
@@ -27,7 +32,9 @@ go_test(
     srcs = ["oomkiller_test.go"],
     embed = [":oomkiller"],
     deps = [
+        "//pkg/fd",
         "//pkg/hostarch",
         "//pkg/sentry/kernel",
+        "@org_golang_x_sys//unix:go_default_library",
     ],
 )

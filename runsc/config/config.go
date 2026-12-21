@@ -404,6 +404,20 @@ type Config struct {
 	// Valid non-zero values are in [50, 99].
 	GuestOOMThresholdPct int `flag:"guest-oom-threshold-pct"`
 
+	// GuestOOMHostThresholdPct is the percentage of host physical RAM usage
+	// ((MemTotal - MemAvailable) * 100 / MemTotal) at which the in-sentry guest
+	// OOM killer activates to protect an overcommitted host, subject to
+	// GuestOOMHostMinSandboxMB. 0 disables host-pressure monitoring. Valid
+	// non-zero values are in [50, 99].
+	GuestOOMHostThresholdPct int `flag:"guest-oom-host-threshold-pct"`
+
+	// GuestOOMHostMinSandboxMB is the minimum memory usage (in MiB) this
+	// sandbox must be consuming before host memory pressure can trigger a guest
+	// OOM kill in this sandbox. This fairness guard prevents small or idle
+	// sandboxes from killing processes when another sandbox saturates host RAM.
+	// Valid values are >= 0; default is 256.
+	GuestOOMHostMinSandboxMB int `flag:"guest-oom-host-min-sandbox-mb"`
+
 	// NVProxy enables support for Nvidia GPUs.
 	NVProxy bool `flag:"nvproxy"`
 
@@ -659,6 +673,12 @@ func (c *Config) Validate() error {
 	}
 	if c.GuestOOMThresholdPct != 0 && (c.GuestOOMThresholdPct < 50 || c.GuestOOMThresholdPct >= 100) {
 		return fmt.Errorf("guest-oom-threshold-pct must be 0 (disabled) or between 50 and 99, got: %d", c.GuestOOMThresholdPct)
+	}
+	if c.GuestOOMHostThresholdPct != 0 && (c.GuestOOMHostThresholdPct < 50 || c.GuestOOMHostThresholdPct >= 100) {
+		return fmt.Errorf("guest-oom-host-threshold-pct must be 0 (disabled) or between 50 and 99, got: %d", c.GuestOOMHostThresholdPct)
+	}
+	if c.GuestOOMHostMinSandboxMB < 0 {
+		return fmt.Errorf("guest-oom-host-min-sandbox-mb must be >= 0, got: %d", c.GuestOOMHostMinSandboxMB)
 	}
 	return nil
 }

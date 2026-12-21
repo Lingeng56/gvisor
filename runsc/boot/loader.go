@@ -483,6 +483,11 @@ type Args struct {
 	// process opened to cap host CPU idle states. The Loader takes
 	// ownership of it. -1 if unset.
 	CPUDMALatencyFD int
+	// HostMeminfoFD is an optional pre-opened read-only FD for host
+	// /proc/meminfo used by the guest OOM killer when host memory pressure
+	// protection is enabled. The Loader takes ownership of it and closes it on
+	// Destroy or on New error. nil if unset.
+	HostMeminfoFD *fd.FD
 	// Device is an optional argument that is passed to the platform. The Loader
 	// takes ownership of this file and may close it at any time.
 	Device *fd.FD
@@ -645,6 +650,19 @@ func shouldEnableClockMonotonicRaw(spec *specs.Spec, conf *config.Config) bool {
 // New initializes a new kernel loader configured by spec.
 // New also handles setting up a kernel for restoring a container.
 func New(args Args) (*Loader, error) {
+	// Ensure HostMeminfoFD is closed cleanly on any early error path before
+	// Loader is returned to the caller.
+	hostMeminfoFD := args.HostMeminfoFD
+	var createdOOMKiller *oomkiller.OOMKiller
+	oomCU := cleanup.Make(func() {
+		if createdOOMKiller != nil {
+			createdOOMKiller.Close()
+		} else if hostMeminfoFD != nil {
+			_ = hostMeminfoFD.Close()
+		}
+	})
+	defer oomCU.Clean()
+
 	stopProfilingRuntime := profile.Start(args.ProfileOpts)
 	stopProfiling := func() {
 		stopProfilingRuntime()
@@ -961,7 +979,9 @@ func New(args Args) (*Loader, error) {
 		return nil, fmt.Errorf("setting watchdog action: %w", err)
 	}
 	l.watchdog = watchdog.New(l.k, dogOpts)
-	l.oomKiller = newOOMKiller(l.k, args.Conf)
+	l.oomKiller = newOOMKiller(l.k, args.Conf, hostMeminfoFD)
+	hostMeminfoFD = nil
+	createdOOMKiller = l.oomKiller
 
 	// Populate the default limit set: it needs getrlimit(2), which the seccomp
 	// filters later deny.
@@ -1038,6 +1058,7 @@ func New(args Args) (*Loader, error) {
 	}
 	args.StartupTimer.Reached("control server started")
 
+	oomCU.Release()
 	return l, nil
 }
 
@@ -1145,7 +1166,7 @@ func (l *Loader) Destroy() {
 		l.stopSignalForwarding()
 	}
 	if l.oomKiller != nil {
-		l.oomKiller.Stop()
+		l.oomKiller.Close()
 	}
 	l.watchdog.Stop()
 
@@ -1290,17 +1311,41 @@ func createMemoryFile(appHugePages bool, hostTHP HostTHP) (*pgalloc.MemoryFile, 
 	return mf, nil
 }
 
-func newOOMKiller(k *kernel.Kernel, conf *config.Config) *oomkiller.OOMKiller {
-	if conf.GuestOOMThresholdPct <= 0 {
+func newOOMKiller(k *kernel.Kernel, conf *config.Config, hostMeminfoFD *fd.FD) *oomkiller.OOMKiller {
+	sandboxThresholdPct := conf.GuestOOMThresholdPct
+	if sandboxThresholdPct > 0 && usage.MaximumTotalMemoryBytes == 0 {
+		log.Warningf("Guest OOM sandbox-limit protection requested (--guest-oom-threshold-pct=%d), but sandbox has no memory limit; disabling sandbox-limit OOM trigger", sandboxThresholdPct)
+		sandboxThresholdPct = 0
+	}
+
+	hostThresholdPct := conf.GuestOOMHostThresholdPct
+	if hostThresholdPct > 0 && hostMeminfoFD == nil {
+		log.Warningf("Guest OOM host-pressure protection requested (--guest-oom-host-threshold-pct=%d), but host /proc/meminfo FD is unavailable; disabling host-pressure OOM trigger", hostThresholdPct)
+		hostThresholdPct = 0
+	}
+
+	if sandboxThresholdPct <= 0 && hostThresholdPct <= 0 {
+		if hostMeminfoFD != nil {
+			_ = hostMeminfoFD.Close()
+		}
 		return nil
 	}
-	if usage.MaximumTotalMemoryBytes == 0 {
-		log.Warningf("Guest OOM killer requested (--guest-oom-threshold-pct=%d), but sandbox has no memory limit; disabling guest OOM killer", conf.GuestOOMThresholdPct)
-		return nil
+
+	if hostThresholdPct <= 0 && hostMeminfoFD != nil {
+		_ = hostMeminfoFD.Close()
+		hostMeminfoFD = nil
+	}
+
+	var hostMinSandboxBytes uint64
+	if conf.GuestOOMHostMinSandboxMB > 0 {
+		hostMinSandboxBytes = uint64(conf.GuestOOMHostMinSandboxMB) << 20
 	}
 	return oomkiller.New(k, oomkiller.Opts{
-		MemoryLimitBytes: usage.MaximumTotalMemoryBytes,
-		ThresholdPct:     conf.GuestOOMThresholdPct,
+		MemoryLimitBytes:    usage.MaximumTotalMemoryBytes,
+		ThresholdPct:        sandboxThresholdPct,
+		HostThresholdPct:    hostThresholdPct,
+		HostMinSandboxBytes: hostMinSandboxBytes,
+		HostMeminfoFD:       hostMeminfoFD,
 	})
 }
 

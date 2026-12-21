@@ -13,7 +13,7 @@
 // limitations under the License.
 
 // Package oomkiller implements an opt-in, in-sentry guest OOM killer that
-// detects sandbox memory pressure before the host cgroup OOM killer terminates
+// detects sandbox or host memory pressure before the host OOM killer terminates
 // the entire sentry process, and selectively sends SIGKILL to the worst
 // offending guest thread group while strictly protecting PID 1 and processes
 // with oom_score_adj == -1000.
@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/fd"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/metric"
@@ -45,8 +46,17 @@ const (
 	OOMScoreAdjMax = 1000
 
 	// DefaultCheckInterval is the background polling interval used to detect
-	// gradual memory growth and pages committed after allocation.
+	// gradual memory growth and pages committed after allocation when
+	// sandbox-limit protection is enabled.
 	DefaultCheckInterval = 50 * time.Millisecond
+
+	// DefaultHostCheckInterval is the background polling interval used when
+	// only host-level OOM protection is enabled (ThresholdPct == 0).
+	DefaultHostCheckInterval = time.Second
+
+	// DefaultHostMinSandboxBytes is the default minimum sandbox memory usage
+	// required before host memory pressure can trigger a kill in this sandbox.
+	DefaultHostMinSandboxBytes = 256 << 20 // 256 MiB
 
 	// DefaultKillCooldown is the grace window after sending SIGKILL to a victim
 	// during which the OOM killer waits for the dying process to release its
@@ -58,42 +68,103 @@ const (
 	// notifications trigger memory checks under sustained allocation storms.
 	defaultPressureDebounce = 5 * time.Millisecond
 
+	// defaultHostReadInterval bounds how often host /proc/meminfo is read via
+	// pread64 during steady-state polling and rapid allocation bursts.
+	defaultHostReadInterval = 250 * time.Millisecond
+
+	// defaultHostAllocNotifyStep is the net MemoryFile allocation growth step
+	// above HostMinSandboxBytes that wakes the OOM killer to check host
+	// memory pressure promptly during rapid allocations.
+	defaultHostAllocNotifyStep = 16 << 20 // 16 MiB
+
 	// defaultEvictGrace is the short window given to newly-started evictions of
 	// evictable caches before killing a victim, provided usage remains below
 	// the emergency threshold.
 	defaultEvictGrace = 20 * time.Millisecond
 
 	// noVictimLogInterval rate-limits warnings when memory pressure persists
-	// with no eligible (non-protected) guest processes to terminate.
+	// with no eligible (non-protected) guest processes to terminate, or when
+	// host /proc/meminfo reads fail repeatedly.
 	noVictimLogInterval = 5 * time.Second
 
 	// maxPressureMarginBytes caps how far below the kill threshold the
 	// MemoryFile fast-path trigger begins waking the OOM killer to account for
 	// sentry Go runtime overhead.
 	maxPressureMarginBytes = 128 << 20 // 128 MiB
+
+	// meminfoReadBufSize is the reusable buffer size for pread64 on host
+	// /proc/meminfo.
+	meminfoReadBufSize = 4096
 )
 
-var killsMetric = metric.MustCreateNewUint64Metric("/oom_killer/kills", metric.Uint64Metadata{
-	Cumulative:  true,
-	Description: "Total number of guest thread groups terminated by the in-sentry guest OOM killer.",
-})
+var (
+	killsMetric = metric.MustCreateNewUint64Metric("/oom_killer/kills", metric.Uint64Metadata{
+		Cumulative:  true,
+		Description: "Total number of guest thread groups terminated by the in-sentry guest OOM killer.",
+	})
+	hostKillsMetric = metric.MustCreateNewUint64Metric("/oom_killer/host_pressure_kills", metric.Uint64Metadata{
+		Cumulative:  true,
+		Description: "Total number of guest thread groups terminated by the in-sentry guest OOM killer due to host memory pressure.",
+	})
+)
+
+// pressureTrigger identifies why a guest OOM kill was triggered.
+type pressureTrigger uint8
+
+const (
+	triggerNone pressureTrigger = iota
+	triggerSandboxLimit
+	triggerHostPressure
+)
+
+func (t pressureTrigger) String() string {
+	switch t {
+	case triggerSandboxLimit:
+		return "sandbox_limit"
+	case triggerHostPressure:
+		return "host_pressure"
+	default:
+		return "none"
+	}
+}
 
 // Opts configures the in-sentry guest OOM killer.
 type Opts struct {
 	// MemoryLimitBytes is the effective sandbox memory limit in bytes. If 0,
-	// the OOM killer remains inert.
+	// sandbox-limit monitoring remains inert (host-pressure monitoring may
+	// still be active if HostThresholdPct > 0).
 	MemoryLimitBytes uint64
 
 	// ThresholdPct is the percentage of MemoryLimitBytes at which the guest OOM
-	// killer activates (valid non-zero values: 50..99). If 0, it is disabled.
+	// killer activates (valid non-zero values: 50..99). If 0, sandbox-limit
+	// monitoring is disabled.
 	ThresholdPct int
 
+	// HostThresholdPct is the percentage of host RAM usage
+	// ((MemTotal - MemAvailable) * 100 / MemTotal) at which the guest OOM
+	// killer activates to protect an overcommitted host (valid non-zero values:
+	// 50..99). If 0, host-pressure monitoring is disabled.
+	HostThresholdPct int
+
+	// HostMinSandboxBytes is the multi-sandbox fairness floor: when host memory
+	// pressure exceeds HostThresholdPct, this sandbox only considers killing a
+	// guest process if this sandbox's own memory usage is at least
+	// HostMinSandboxBytes. A value of 0 disables the floor.
+	HostMinSandboxBytes uint64
+
+	// HostMeminfoFD is a pre-opened read-only FD for host /proc/meminfo used
+	// when HostThresholdPct > 0. OOMKiller takes ownership of HostMeminfoFD and
+	// closes it in Close(). If nil, host memory reads are inactive unless a
+	// test injects measureHostFn.
+	HostMeminfoFD *fd.FD
+
 	// CheckInterval is the background polling period. If <= 0,
-	// DefaultCheckInterval is used.
+	// DefaultCheckInterval is used when sandbox-limit monitoring is enabled, or
+	// DefaultHostCheckInterval when only host-pressure monitoring is enabled.
 	CheckInterval time.Duration
 
 	// KillCooldown is the grace window after killing a victim before killing a
-	// second process (unless usage climbs past the emergency threshold). If
+	// second process (unless pressure climbs past the emergency threshold). If
 	// <= 0, DefaultKillCooldown is used.
 	KillCooldown time.Duration
 }
@@ -262,19 +333,23 @@ type victimKey struct {
 	pid kernel.ThreadID
 }
 
-// OOMKiller monitors sandbox memory consumption and terminates the worst
-// offending eligible guest thread group before the host cgroup OOM killer
-// destroys the entire sentry.
+// OOMKiller monitors sandbox and optional host memory consumption and
+// terminates the worst offending eligible guest thread group before the host
+// OOM killer destroys the entire sentry.
 type OOMKiller struct {
-	// Opts holds the normalized configuration options. Immutable after New.
+	// Opts holds the normalized configuration options. Immutable after New
+	// (except HostMeminfoFD ownership which is managed by hostMeminfoFD below).
 	Opts
 
-	k                  *kernel.Kernel
-	threshold          uint64
-	emergencyThreshold uint64
-	mfTriggerThreshold uint64
-	pressureDebounce   time.Duration
-	evictGrace         time.Duration
+	k                   *kernel.Kernel
+	threshold           uint64
+	emergencyThreshold  uint64
+	mfTriggerThreshold  uint64
+	hostThresholdPct    int
+	pressureDebounce    time.Duration
+	hostReadInterval    time.Duration
+	hostAllocNotifyStep uint64
+	evictGrace          time.Duration
 
 	// stop carries stop requests to the monitoring loop. Initialized by New and
 	// reused across Start/Stop cycles; never closed.
@@ -289,19 +364,28 @@ type OOMKiller struct {
 	pressureCh chan struct{}
 
 	// The fields below are owned exclusively by the monitoring goroutine while
-	// running (synchronized across Start/Stop by mu + stop/done handshake).
-	// checklocks does not model goroutine ownership.
+	// running (synchronized across Start/Stop/Close/ReleaseHostMeminfoFD by
+	// mu + stop/done handshake). checklocks does not model goroutine ownership.
+	hostMeminfoFD     *fd.FD
+	meminfoBuf        [meminfoReadBufSize]byte
 	killedVictims     map[victimKey]time.Time
 	lastKillTime      time.Time
 	lastKillUsage     uint64
+	lastKillTrigger   pressureTrigger
+	lastKillHostUsage uint64
 	evictWaitUntil    time.Time
 	lastNoVictimLog   time.Time
+	lastHostErrLog    time.Time
 	lastPressureCheck time.Time
+	lastHostRead      time.Time
+	cachedHostInfo    HostMemInfo
 	metricsSamples    [2]metrics.Sample
 
 	// Injectable hooks for deterministic unit testing. Immutable after New
-	// (tests may override before calling step/Start).
+	// (tests may override before calling step/Start; Close/ReleaseHostMeminfoFD
+	// clear measureHostFn after stopping the monitoring goroutine).
 	measureUsageFn  func() (uint64, error)
+	measureHostFn   func() (HostMemInfo, error)
 	snapshotProcsFn func() []ProcessInfo
 	killVictimFn    func(ProcessInfo) error
 	tryEvictFn      func() bool
@@ -316,38 +400,64 @@ type OOMKiller struct {
 }
 
 // New creates a new guest OOM killer for k. It does not start monitoring until
-// Start is called.
+// Start is called. If opts.HostMeminfoFD is non-nil, OOMKiller takes ownership
+// of it and closes it when Close is called.
 func New(k *kernel.Kernel, opts Opts) *OOMKiller {
+	threshold, emergencyThreshold, mfTriggerThreshold := ComputeThresholds(opts.MemoryLimitBytes, opts.ThresholdPct)
+	hostThresholdPct := 0
+	if opts.HostThresholdPct > 0 && opts.HostThresholdPct < 100 {
+		hostThresholdPct = opts.HostThresholdPct
+	}
 	if opts.CheckInterval <= 0 {
-		opts.CheckInterval = DefaultCheckInterval
+		if threshold == 0 && hostThresholdPct > 0 {
+			opts.CheckInterval = DefaultHostCheckInterval
+		} else {
+			opts.CheckInterval = DefaultCheckInterval
+		}
 	}
 	if opts.KillCooldown <= 0 {
 		opts.KillCooldown = DefaultKillCooldown
 	}
-	threshold, emergencyThreshold, mfTriggerThreshold := ComputeThresholds(opts.MemoryLimitBytes, opts.ThresholdPct)
+	hostMeminfoFD := opts.HostMeminfoFD
+	opts.HostMeminfoFD = nil
 	o := &OOMKiller{
-		Opts:               opts,
-		k:                  k,
-		threshold:          threshold,
-		emergencyThreshold: emergencyThreshold,
-		mfTriggerThreshold: mfTriggerThreshold,
-		pressureDebounce:   defaultPressureDebounce,
-		evictGrace:         defaultEvictGrace,
-		stop:               make(chan struct{}),
-		done:               make(chan struct{}),
-		pressureCh:         make(chan struct{}, 1),
-		killedVictims:      make(map[victimKey]time.Time),
+		Opts:                opts,
+		k:                   k,
+		threshold:           threshold,
+		emergencyThreshold:  emergencyThreshold,
+		mfTriggerThreshold:  mfTriggerThreshold,
+		hostThresholdPct:    hostThresholdPct,
+		pressureDebounce:    defaultPressureDebounce,
+		hostReadInterval:    defaultHostReadInterval,
+		hostAllocNotifyStep: defaultHostAllocNotifyStep,
+		evictGrace:          defaultEvictGrace,
+		stop:                make(chan struct{}),
+		done:                make(chan struct{}),
+		pressureCh:          make(chan struct{}, 1),
+		hostMeminfoFD:       hostMeminfoFD,
+		killedVictims:       make(map[victimKey]time.Time),
 		metricsSamples: [2]metrics.Sample{
 			{Name: "/memory/classes/total:bytes"},
 			{Name: "/memory/classes/heap/released:bytes"},
 		},
 	}
 	o.measureUsageFn = o.measureUsage
+	if hostMeminfoFD != nil {
+		o.measureHostFn = o.measureHostMemInfo
+	}
 	o.snapshotProcsFn = o.snapshotProcesses
 	o.killVictimFn = o.killVictim
 	o.tryEvictFn = o.tryStartEvictions
 	o.isPausedFn = o.isPaused
 	return o
+}
+
+func (o *OOMKiller) hostEnabled() bool {
+	return o.hostThresholdPct > 0 && o.measureHostFn != nil
+}
+
+func (o *OOMKiller) enabled() bool {
+	return o.threshold > 0 || o.hostEnabled()
 }
 
 // Start begins memory pressure monitoring and registers the fast-path
@@ -361,8 +471,9 @@ func (o *OOMKiller) Start() {
 	if o.running {
 		return
 	}
-	if o.threshold == 0 {
-		log.Infof("Guest OOM killer disabled (limit=%d bytes, threshold_pct=%d)", o.MemoryLimitBytes, o.ThresholdPct)
+	if !o.enabled() {
+		log.Infof("Guest OOM killer disabled (limit=%d bytes, threshold_pct=%d, host_threshold_pct=%d)",
+			o.MemoryLimitBytes, o.ThresholdPct, o.HostThresholdPct)
 		return
 	}
 
@@ -374,30 +485,75 @@ func (o *OOMKiller) Start() {
 
 	if o.k != nil {
 		if mf := o.k.MemoryFile(); mf != nil {
-			mf.SetPressureCallback(o.mfTriggerThreshold, o.notifyPressure)
+			var growthFloor, growthStep uint64
+			if o.hostEnabled() {
+				growthFloor = o.HostMinSandboxBytes
+				growthStep = o.hostAllocNotifyStep
+			}
+			mf.SetPressureCallbacks(o.mfTriggerThreshold, growthFloor, growthStep, o.notifyPressure)
 		}
 	}
 
-	log.Infof("Starting guest OOM killer: limit=%dMB threshold=%dMB (%d%%) emergency=%dMB interval=%v cooldown=%v",
+	log.Infof("Starting guest OOM killer: limit=%dMB threshold=%dMB (%d%%) emergency=%dMB host_threshold=%d%% host_min_sandbox=%dMB interval=%v cooldown=%v",
 		bytesToMB(o.MemoryLimitBytes), bytesToMB(o.threshold), o.ThresholdPct,
-		bytesToMB(o.emergencyThreshold), o.CheckInterval, o.KillCooldown)
+		bytesToMB(o.emergencyThreshold), o.hostThresholdPct, bytesToMB(o.HostMinSandboxBytes),
+		o.CheckInterval, o.KillCooldown)
 	go o.loop() // S/R-SAFE: guest OOM killer is stopped during save and recreated/restarted on restore.
 	o.running = true
 }
 
 // Stop removes the MemoryFile allocation pressure callback, stops the
-// monitoring goroutine, and waits until it exits. Stop is idempotent.
+// monitoring goroutine, and waits until it exits. Stop is idempotent and
+// preserves any owned host meminfo FD so Start may be called again (e.g. after
+// a save-with-resume checkpoint). Call Close to release the host meminfo FD on
+// permanent teardown.
 //
 // +checklocksexclude:o.mu
 func (o *OOMKiller) Stop() {
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	o.stopLocked()
+}
+
+// Close stops monitoring (if running) and closes any owned host /proc/meminfo
+// FD. Close is idempotent.
+//
+// +checklocksexclude:o.mu
+func (o *OOMKiller) Close() {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.stopLocked()
+	if o.hostMeminfoFD != nil {
+		_ = o.hostMeminfoFD.Close()
+		o.hostMeminfoFD = nil
+		o.measureHostFn = nil
+	}
+}
+
+// ReleaseHostMeminfoFD stops monitoring (if running) and transfers ownership
+// of the pre-opened host /proc/meminfo FD back to the caller. This is used
+// during checkpoint restore to carry the FD across kernel replacement after
+// seccomp filters have been installed.
+//
+// +checklocksexclude:o.mu
+func (o *OOMKiller) ReleaseHostMeminfoFD() *fd.FD {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.stopLocked()
+	f := o.hostMeminfoFD
+	o.hostMeminfoFD = nil
+	o.measureHostFn = nil
+	return f
+}
+
+// +checklocks:o.mu
+func (o *OOMKiller) stopLocked() {
 	if !o.running {
 		return
 	}
 	if o.k != nil {
 		if mf := o.k.MemoryFile(); mf != nil {
-			mf.SetPressureCallback(0, nil)
+			mf.SetPressureCallbacks(0, 0, 0, nil)
 		}
 	}
 	log.Infof("Stopping guest OOM killer")
@@ -420,6 +576,38 @@ func (o *OOMKiller) loop() {
 	ticker := time.NewTicker(o.CheckInterval)
 	defer ticker.Stop()
 
+	var (
+		graceTimer *time.Timer
+		graceCh    <-chan time.Time
+	)
+	defer func() {
+		if graceTimer != nil {
+			graceTimer.Stop()
+		}
+	}()
+	armGrace := func() {
+		if o.evictWaitUntil.IsZero() || o.CheckInterval <= o.evictGrace {
+			graceCh = nil
+			return
+		}
+		d := time.Until(o.evictWaitUntil)
+		if d <= 0 {
+			d = time.Millisecond
+		}
+		if graceTimer == nil {
+			graceTimer = time.NewTimer(d)
+		} else {
+			if !graceTimer.Stop() {
+				select {
+				case <-graceTimer.C:
+				default:
+				}
+			}
+			graceTimer.Reset(d)
+		}
+		graceCh = graceTimer.C
+	}
+
 	for {
 		select {
 		case <-o.stop:
@@ -427,8 +615,14 @@ func (o *OOMKiller) loop() {
 			return
 		case <-ticker.C:
 			o.step(time.Now())
+			armGrace()
+		case <-graceCh:
+			graceCh = nil
+			o.step(time.Now())
+			armGrace()
 		case <-o.pressureCh:
 			o.stepFromPressure(time.Now())
+			armGrace()
 		}
 	}
 }
@@ -441,10 +635,29 @@ func (o *OOMKiller) stepFromPressure(now time.Time) {
 	o.step(now)
 }
 
+// sampleHostMemInfo returns host memory usage, rate-limiting reads to
+// hostReadInterval unless forceFresh is true. The boolean result reports
+// whether the returned snapshot was served from the rate-limit cache.
+func (o *OOMKiller) sampleHostMemInfo(now time.Time, forceFresh bool) (HostMemInfo, bool, error) {
+	if !forceFresh && !o.lastHostRead.IsZero() {
+		age := now.Sub(o.lastHostRead)
+		if age >= 0 && age < o.hostReadInterval {
+			return o.cachedHostInfo, true, nil
+		}
+	}
+	info, err := o.measureHostFn()
+	if err != nil {
+		return HostMemInfo{}, false, err
+	}
+	o.cachedHostInfo = info
+	o.lastHostRead = now
+	return info, false, nil
+}
+
 // step executes a single memory pressure check and kills at most one eligible
-// victim if memory exceeds the configured threshold.
+// victim if sandbox or host memory exceeds the configured threshold.
 func (o *OOMKiller) step(now time.Time) {
-	if o.threshold == 0 || o.isPausedFn() {
+	if !o.enabled() || o.isPausedFn() {
 		return
 	}
 
@@ -461,21 +674,84 @@ func (o *OOMKiller) step(now time.Time) {
 		log.Warningf("Guest OOM killer: failed to measure memory usage: %v", err)
 		return
 	}
-	if used < o.threshold {
+
+	trigger := triggerNone
+	var (
+		emergency      bool
+		hostInfo       HostMemInfo
+		usedCachedHost bool
+	)
+
+	if o.threshold > 0 && used >= o.threshold {
+		trigger = triggerSandboxLimit
+		emergency = used >= o.emergencyThreshold
+	} else if o.hostEnabled() && used >= o.HostMinSandboxBytes {
+		var hostErr error
+		hostInfo, usedCachedHost, hostErr = o.sampleHostMemInfo(now, false /* forceFresh */)
+		if hostErr != nil {
+			if o.lastHostErrLog.IsZero() || now.Sub(o.lastHostErrLog) >= noVictimLogInterval {
+				log.Warningf("Guest OOM killer: failed to read host /proc/meminfo: %v", hostErr)
+				o.lastHostErrLog = now
+			}
+			return
+		}
+		if hostUsageMeetsThreshold(hostInfo.UsedBytes, hostInfo.TotalBytes, o.hostThresholdPct) {
+			trigger = triggerHostPressure
+			emergency = hostUsageMeetsEmergency(hostInfo.UsedBytes, hostInfo.TotalBytes, o.hostThresholdPct)
+		}
+	}
+
+	if trigger == triggerNone {
 		o.evictWaitUntil = time.Time{}
 		return
 	}
 
 	// Respect cooldown after a recent kill so the dying victim has time to tear
-	// down its address space and decommit its pages, unless memory keeps
+	// down its address space and decommit its pages, unless pressure keeps
 	// climbing past the emergency threshold.
 	inCooldown := !o.lastKillTime.IsZero() && now.Sub(o.lastKillTime) < o.KillCooldown
-	emergency := used >= o.emergencyThreshold
-	if inCooldown && (!emergency || used <= o.lastKillUsage) {
-		return
+	if inCooldown {
+		escalate := false
+		if emergency {
+			switch trigger {
+			case triggerSandboxLimit:
+				escalate = used > o.lastKillUsage
+			case triggerHostPressure:
+				escalate = o.lastKillTrigger != triggerHostPressure || hostInfo.UsedBytes > o.lastKillHostUsage
+			}
+		}
+		if !escalate {
+			return
+		}
 	}
 
-	// Best-effort eviction of evictable caches before killing. If usage is
+	// Anti-stampede re-check: if our host memory sample came from the rate-limit
+	// cache and we are past cooldown and any pending eviction grace window, take
+	// a fresh /proc/meminfo sample before kicking off new evictions or killing a
+	// victim. If another sandbox or cache eviction already relieved host RAM,
+	// back off immediately.
+	waitingEvictGrace := !emergency && !o.evictWaitUntil.IsZero() && now.Before(o.evictWaitUntil)
+	if waitingEvictGrace {
+		return
+	}
+	if trigger == triggerHostPressure && usedCachedHost {
+		fresh, _, hostErr := o.sampleHostMemInfo(now, true /* forceFresh */)
+		if hostErr != nil {
+			if o.lastHostErrLog.IsZero() || now.Sub(o.lastHostErrLog) >= noVictimLogInterval {
+				log.Warningf("Guest OOM killer: failed to re-read host /proc/meminfo: %v", hostErr)
+				o.lastHostErrLog = now
+			}
+			return
+		}
+		hostInfo = fresh
+		if !hostUsageMeetsThreshold(hostInfo.UsedBytes, hostInfo.TotalBytes, o.hostThresholdPct) {
+			o.evictWaitUntil = time.Time{}
+			return
+		}
+		emergency = hostUsageMeetsEmergency(hostInfo.UsedBytes, hostInfo.TotalBytes, o.hostThresholdPct)
+	}
+
+	// Best-effort eviction of evictable caches before killing. If pressure is
 	// below the emergency threshold and new evictions were actually kicked off,
 	// grant a brief grace window to see if eviction relieves pressure.
 	if emergency {
@@ -487,9 +763,8 @@ func (o *OOMKiller) step(now time.Time) {
 				o.evictWaitUntil = now.Add(o.evictGrace)
 				return
 			}
-		} else if now.Before(o.evictWaitUntil) {
-			return
 		} else {
+			// Eviction grace window has elapsed (checked above).
 			o.evictWaitUntil = time.Time{}
 		}
 	}
@@ -501,11 +776,26 @@ func (o *OOMKiller) step(now time.Time) {
 		}
 	}
 
-	victim, score, ok := SelectVictim(procs, o.MemoryLimitBytes)
+	scoreTotalMem := o.MemoryLimitBytes
+	if scoreTotalMem == 0 {
+		scoreTotalMem = hostInfo.TotalBytes
+	}
+	if scoreTotalMem == 0 {
+		scoreTotalMem = used
+	}
+
+	victim, score, ok := SelectVictim(procs, scoreTotalMem)
 	if !ok {
 		if o.lastNoVictimLog.IsZero() || now.Sub(o.lastNoVictimLog) >= noVictimLogInterval {
-			log.Warningf("Guest OOM killer: memory pressure with no eligible victim (used=%dMB threshold=%dMB limit=%dMB)",
-				bytesToMB(used), bytesToMB(o.threshold), bytesToMB(o.MemoryLimitBytes))
+			if trigger == triggerHostPressure {
+				log.Warningf("Guest OOM killer: memory pressure with no eligible victim (trigger=%s host_used=%dMB host_total=%dMB host_pct=%d%% host_threshold=%d%% sandbox_used=%dMB sandbox_min=%dMB sandbox_limit=%dMB)",
+					trigger, bytesToMB(hostInfo.UsedBytes), bytesToMB(hostInfo.TotalBytes),
+					usagePercent(hostInfo.UsedBytes, hostInfo.TotalBytes), o.hostThresholdPct,
+					bytesToMB(used), bytesToMB(o.HostMinSandboxBytes), bytesToMB(o.MemoryLimitBytes))
+			} else {
+				log.Warningf("Guest OOM killer: memory pressure with no eligible victim (trigger=%s sandbox_used=%dMB threshold=%dMB sandbox_limit=%dMB)",
+					trigger, bytesToMB(used), bytesToMB(o.threshold), bytesToMB(o.MemoryLimitBytes))
+			}
 			o.lastNoVictimLog = now
 		}
 		return
@@ -522,13 +812,37 @@ func (o *OOMKiller) step(now time.Time) {
 	}
 
 	killsMetric.Increment()
+	if trigger == triggerHostPressure {
+		hostKillsMetric.Increment()
+	}
 	o.lastKillTime = now
 	o.lastKillUsage = used
+	o.lastKillTrigger = trigger
+	if trigger == triggerHostPressure {
+		o.lastKillHostUsage = hostInfo.UsedBytes
+	} else {
+		o.lastKillHostUsage = 0
+	}
 	o.evictWaitUntil = time.Time{}
 	o.killedVictims[victimKey{tg: victim.TG, pid: victim.PID}] = now
-	log.Warningf("Guest OOM killer: killed pid=%d comm=%q rss=%dMB oom_score_adj=%d score=%d (used=%dMB threshold=%dMB limit=%dMB)",
-		victim.PID, victim.Comm, bytesToMB(victim.RSSBytes), victim.OOMScoreAdj, score,
-		bytesToMB(used), bytesToMB(o.threshold), bytesToMB(o.MemoryLimitBytes))
+	if trigger == triggerHostPressure {
+		log.Warningf("Guest OOM killer: killed pid=%d comm=%q rss=%dMB oom_score_adj=%d score=%d (trigger=%s host_used=%dMB host_total=%dMB host_pct=%d%% host_threshold=%d%% sandbox_used=%dMB sandbox_min=%dMB sandbox_limit=%dMB)",
+			victim.PID, victim.Comm, bytesToMB(victim.RSSBytes), victim.OOMScoreAdj, score,
+			trigger, bytesToMB(hostInfo.UsedBytes), bytesToMB(hostInfo.TotalBytes),
+			usagePercent(hostInfo.UsedBytes, hostInfo.TotalBytes), o.hostThresholdPct,
+			bytesToMB(used), bytesToMB(o.HostMinSandboxBytes), bytesToMB(o.MemoryLimitBytes))
+	} else {
+		log.Warningf("Guest OOM killer: killed pid=%d comm=%q rss=%dMB oom_score_adj=%d score=%d (trigger=%s sandbox_used=%dMB threshold=%dMB sandbox_limit=%dMB)",
+			victim.PID, victim.Comm, bytesToMB(victim.RSSBytes), victim.OOMScoreAdj, score,
+			trigger, bytesToMB(used), bytesToMB(o.threshold), bytesToMB(o.MemoryLimitBytes))
+	}
+}
+
+func (o *OOMKiller) measureHostMemInfo() (HostMemInfo, error) {
+	if o.hostMeminfoFD == nil {
+		return HostMemInfo{}, errNoHostMeminfoFD
+	}
+	return readMemInfoFD(o.hostMeminfoFD.FD(), o.meminfoBuf[:])
 }
 
 func (o *OOMKiller) isPaused() bool {

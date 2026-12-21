@@ -46,6 +46,12 @@ func TestDefault(t *testing.T) {
 	if c.GuestOOMThresholdPct != 0 {
 		t.Errorf("GuestOOMThresholdPct=%d, want 0", c.GuestOOMThresholdPct)
 	}
+	if c.GuestOOMHostThresholdPct != 0 {
+		t.Errorf("GuestOOMHostThresholdPct=%d, want 0", c.GuestOOMHostThresholdPct)
+	}
+	if c.GuestOOMHostMinSandboxMB != 256 {
+		t.Errorf("GuestOOMHostMinSandboxMB=%d, want 256", c.GuestOOMHostMinSandboxMB)
+	}
 
 	// All defaults doesn't require setting flags.
 	flags := c.ToFlags()
@@ -475,6 +481,48 @@ func TestValidationFail(t *testing.T) {
 				"guest-oom-threshold-pct": "150",
 			},
 			error: "guest-oom-threshold-pct must be 0 (disabled) or between 50 and 99",
+		},
+		{
+			name: "guest-oom-host-threshold-pct:negative",
+			flags: map[string]string{
+				"guest-oom-host-threshold-pct": "-1",
+			},
+			error: "guest-oom-host-threshold-pct must be 0 (disabled) or between 50 and 99",
+		},
+		{
+			name: "guest-oom-host-threshold-pct:too-low-1",
+			flags: map[string]string{
+				"guest-oom-host-threshold-pct": "1",
+			},
+			error: "guest-oom-host-threshold-pct must be 0 (disabled) or between 50 and 99",
+		},
+		{
+			name: "guest-oom-host-threshold-pct:too-low-49",
+			flags: map[string]string{
+				"guest-oom-host-threshold-pct": "49",
+			},
+			error: "guest-oom-host-threshold-pct must be 0 (disabled) or between 50 and 99",
+		},
+		{
+			name: "guest-oom-host-threshold-pct:100",
+			flags: map[string]string{
+				"guest-oom-host-threshold-pct": "100",
+			},
+			error: "guest-oom-host-threshold-pct must be 0 (disabled) or between 50 and 99",
+		},
+		{
+			name: "guest-oom-host-threshold-pct:over-100",
+			flags: map[string]string{
+				"guest-oom-host-threshold-pct": "150",
+			},
+			error: "guest-oom-host-threshold-pct must be 0 (disabled) or between 50 and 99",
+		},
+		{
+			name: "guest-oom-host-min-sandbox-mb:negative",
+			flags: map[string]string{
+				"guest-oom-host-min-sandbox-mb": "-1",
+			},
+			error: "guest-oom-host-min-sandbox-mb must be >= 0",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1239,6 +1287,85 @@ func TestGuestOOMThresholdPctValid(t *testing.T) {
 			}
 			if found != tc.wantFlag {
 				t.Errorf("ToFlags() = %v; contains %q = %v, want %v", flags, wantStr, found, tc.wantFlag)
+			}
+		})
+	}
+}
+
+func TestGuestOOMHostFlagsValid(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		hostPct   string
+		minMB     string
+		wantPct   int
+		wantMinMB int
+		wantFlags []string
+	}{
+		{
+			name:      "defaults",
+			wantPct:   0,
+			wantMinMB: 256,
+		},
+		{
+			name:      "host-only 90 pct default min",
+			hostPct:   "90",
+			wantPct:   90,
+			wantMinMB: 256,
+			wantFlags: []string{"--guest-oom-host-threshold-pct=90"},
+		},
+		{
+			name:      "host 50 pct with zero min floor",
+			hostPct:   "50",
+			minMB:     "0",
+			wantPct:   50,
+			wantMinMB: 0,
+			wantFlags: []string{"--guest-oom-host-threshold-pct=50", "--guest-oom-host-min-sandbox-mb=0"},
+		},
+		{
+			name:      "host 99 pct with custom min floor",
+			hostPct:   "99",
+			minMB:     "512",
+			wantPct:   99,
+			wantMinMB: 512,
+			wantFlags: []string{"--guest-oom-host-threshold-pct=99", "--guest-oom-host-min-sandbox-mb=512"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testFlags := flag.NewFlagSet("test", flag.ContinueOnError)
+			RegisterFlags(testFlags)
+			if tc.hostPct != "" {
+				if err := testFlags.Set("guest-oom-host-threshold-pct", tc.hostPct); err != nil {
+					t.Fatalf("Set(guest-oom-host-threshold-pct=%q) failed: %v", tc.hostPct, err)
+				}
+			}
+			if tc.minMB != "" {
+				if err := testFlags.Set("guest-oom-host-min-sandbox-mb", tc.minMB); err != nil {
+					t.Fatalf("Set(guest-oom-host-min-sandbox-mb=%q) failed: %v", tc.minMB, err)
+				}
+			}
+			c, err := NewFromFlags(testFlags)
+			if err != nil {
+				t.Fatalf("NewFromFlags() failed: %v", err)
+			}
+			if c.GuestOOMHostThresholdPct != tc.wantPct {
+				t.Errorf("GuestOOMHostThresholdPct = %d, want %d", c.GuestOOMHostThresholdPct, tc.wantPct)
+			}
+			if c.GuestOOMHostMinSandboxMB != tc.wantMinMB {
+				t.Errorf("GuestOOMHostMinSandboxMB = %d, want %d", c.GuestOOMHostMinSandboxMB, tc.wantMinMB)
+			}
+			c.RootDir = ""
+			flags := c.ToFlags()
+			if len(flags) != len(tc.wantFlags) {
+				t.Errorf("ToFlags() = %v, want %v", flags, tc.wantFlags)
+			}
+			flagSet := make(map[string]struct{}, len(flags))
+			for _, f := range flags {
+				flagSet[f] = struct{}{}
+			}
+			for _, want := range tc.wantFlags {
+				if _, ok := flagSet[want]; !ok {
+					t.Errorf("ToFlags() = %v; missing %q", flags, want)
+				}
 			}
 		})
 	}

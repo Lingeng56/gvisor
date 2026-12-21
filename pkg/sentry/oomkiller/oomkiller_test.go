@@ -15,11 +15,17 @@
 package oomkiller
 
 import (
+	"errors"
+	"io"
 	"math"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/fd"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 )
@@ -475,6 +481,8 @@ func TestDisabledStartStopIsNoop(t *testing.T) {
 	for _, opts := range []Opts{
 		{MemoryLimitBytes: 0, ThresholdPct: 85},
 		{MemoryLimitBytes: 1 * gb, ThresholdPct: 0},
+		{MemoryLimitBytes: 0, ThresholdPct: 0, HostThresholdPct: 90, HostMeminfoFD: nil},
+		{MemoryLimitBytes: 0, ThresholdPct: 0, HostThresholdPct: 100},
 	} {
 		o := New(nil, opts)
 		o.Start()
@@ -485,6 +493,7 @@ func TestDisabledStartStopIsNoop(t *testing.T) {
 			t.Errorf("OOMKiller with opts=%+v started running, want disabled", opts)
 		}
 		o.Stop()
+		o.Close()
 	}
 }
 
@@ -533,4 +542,731 @@ func TestStartStopRestartLifecycle(t *testing.T) {
 		t.Fatal("expected memory check after restart")
 	}
 	o.Stop()
+}
+
+func TestParseMemInfo(t *testing.T) {
+	const kb = uint64(1024)
+
+	t.Run("prefers MemAvailable when present", func(t *testing.T) {
+		raw := "MemTotal:       16384000 kB\n" +
+			"MemFree:         1000000 kB\n" +
+			"MemAvailable:    2048000 kB\n" +
+			"Buffers:          256000 kB\n" +
+			"Cached:           512000 kB\n"
+		info, err := ParseMemInfo([]byte(raw))
+		if err != nil {
+			t.Fatalf("ParseMemInfo failed: %v", err)
+		}
+		if info.TotalBytes != 16384000*kb || info.AvailableBytes != 2048000*kb || info.UsedBytes != (16384000-2048000)*kb {
+			t.Errorf("ParseMemInfo = %+v, want total=%d avail=%d used=%d",
+				info, 16384000*kb, 2048000*kb, (16384000-2048000)*kb)
+		}
+	})
+
+	t.Run("falls back to MemFree + Buffers + Cached when MemAvailable absent", func(t *testing.T) {
+		raw := "MemTotal:       10000000 kB\n" +
+			"MemFree:          500000 kB\n" +
+			"Buffers:          200000 kB\n" +
+			"Cached:           300000 kB\n" +
+			"SwapTotal:             0 kB\n"
+		info, err := ParseMemInfo([]byte(raw))
+		if err != nil {
+			t.Fatalf("ParseMemInfo failed: %v", err)
+		}
+		wantAvail := uint64(1000000) * kb
+		if info.TotalBytes != 10000000*kb || info.AvailableBytes != wantAvail || info.UsedBytes != 9000000*kb {
+			t.Errorf("ParseMemInfo = %+v, want total=%d avail=%d used=%d",
+				info, 10000000*kb, wantAvail, 9000000*kb)
+		}
+	})
+
+	t.Run("falls back to MemFree alone when Buffers and Cached absent", func(t *testing.T) {
+		raw := "MemTotal: 4000 kB\r\nMemFree: 1000 kB\r\n"
+		info, err := ParseMemInfo([]byte(raw))
+		if err != nil {
+			t.Fatalf("ParseMemInfo failed: %v", err)
+		}
+		if info.TotalBytes != 4000*kb || info.AvailableBytes != 1000*kb || info.UsedBytes != 3000*kb {
+			t.Errorf("ParseMemInfo = %+v, want total=%d avail=%d used=%d",
+				info, 4000*kb, 1000*kb, 3000*kb)
+		}
+	})
+
+	t.Run("clamps MemAvailable greater than MemTotal", func(t *testing.T) {
+		raw := "MemTotal: 1000 kB\nMemAvailable: 2500 kB\n"
+		info, err := ParseMemInfo([]byte(raw))
+		if err != nil {
+			t.Fatalf("ParseMemInfo failed: %v", err)
+		}
+		if info.TotalBytes != 1000*kb || info.AvailableBytes != 1000*kb || info.UsedBytes != 0 {
+			t.Errorf("ParseMemInfo = %+v, want clamped avail=%d used=0", info, 1000*kb)
+		}
+	})
+
+	t.Run("clamps fallback MemFree+Buffers+Cached greater than MemTotal", func(t *testing.T) {
+		raw := "MemTotal: 1000 kB\nMemFree: 600 kB\nBuffers: 300 kB\nCached: 300 kB"
+		info, err := ParseMemInfo([]byte(raw))
+		if err != nil {
+			t.Fatalf("ParseMemInfo failed: %v", err)
+		}
+		if info.AvailableBytes != 1000*kb || info.UsedBytes != 0 {
+			t.Errorf("ParseMemInfo = %+v, want clamped avail=%d used=0", info, 1000*kb)
+		}
+	})
+
+	t.Run("accepts raw bytes without kB unit", func(t *testing.T) {
+		raw := "MemTotal:\t8192\nMemAvailable:\t2048\n"
+		info, err := ParseMemInfo([]byte(raw))
+		if err != nil {
+			t.Fatalf("ParseMemInfo failed: %v", err)
+		}
+		if info.TotalBytes != 8192 || info.AvailableBytes != 2048 || info.UsedBytes != 6144 {
+			t.Errorf("ParseMemInfo = %+v, want total=8192 avail=2048 used=6144", info)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{name: "empty", raw: ""},
+		{name: "missing MemTotal", raw: "MemAvailable: 1024 kB\n"},
+		{name: "zero MemTotal", raw: "MemTotal: 0 kB\nMemAvailable: 0 kB\n"},
+		{name: "missing available and free", raw: "MemTotal: 1024 kB\nBuffers: 100 kB\n"},
+		{name: "malformed MemTotal non-numeric", raw: "MemTotal: abc kB\nMemAvailable: 100 kB\n"},
+		{name: "malformed MemAvailable unit", raw: "MemTotal: 1024 kB\nMemAvailable: 100 MB\n"},
+		{name: "malformed trailing token", raw: "MemTotal: 1024 kB extra\nMemAvailable: 100 kB\n"},
+		{name: "overflow kB", raw: "MemTotal: 18446744073709551615 kB\nMemAvailable: 100 kB\n"},
+		{name: "overflow uint64", raw: "MemTotal: 99999999999999999999999 kB\nMemAvailable: 100 kB\n"},
+	} {
+		t.Run("error/"+tc.name, func(t *testing.T) {
+			if info, err := ParseMemInfo([]byte(tc.raw)); err == nil {
+				t.Errorf("ParseMemInfo(%q) = %+v, want error", tc.raw, info)
+			}
+		})
+	}
+}
+
+func TestReadMemInfoFD(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "meminfo")
+	first := "MemTotal:       10000000 kB\nMemFree:         1000000 kB\nMemAvailable:    2000000 kB\n"
+	if err := os.WriteFile(path, []byte(first), 0o644); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+
+	rawFD, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("unix.Open failed: %v", err)
+	}
+	f := fd.New(rawFD)
+	defer f.Close()
+
+	var buf [meminfoReadBufSize]byte
+	info, err := readMemInfoFD(f.FD(), buf[:])
+	if err != nil {
+		t.Fatalf("first readMemInfoFD failed: %v", err)
+	}
+	if info.TotalBytes != 10000000*1024 || info.AvailableBytes != 2000000*1024 {
+		t.Fatalf("first readMemInfoFD = %+v, unexpected values", info)
+	}
+
+	// Update file in place and verify pread from offset 0 observes fresh contents.
+	second := "MemTotal:       10000000 kB\nMemFree:          100000 kB\nMemAvailable:     500000 kB\n"
+	if err := os.WriteFile(path, []byte(second), 0o644); err != nil {
+		t.Fatalf("WriteFile update failed: %v", err)
+	}
+	info, err = readMemInfoFD(f.FD(), buf[:])
+	if err != nil {
+		t.Fatalf("second readMemInfoFD failed: %v", err)
+	}
+	if info.AvailableBytes != 500000*1024 || info.UsedBytes != 9500000*1024 {
+		t.Fatalf("second readMemInfoFD = %+v, want avail=%d used=%d", info, 500000*1024, 9500000*1024)
+	}
+
+	// Empty file returns io.EOF.
+	emptyPath := filepath.Join(dir, "empty")
+	if err := os.WriteFile(emptyPath, nil, 0o644); err != nil {
+		t.Fatalf("WriteFile empty failed: %v", err)
+	}
+	emptyRawFD, err := unix.Open(emptyPath, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("unix.Open empty failed: %v", err)
+	}
+	emptyFD := fd.New(emptyRawFD)
+	defer emptyFD.Close()
+	if _, err := readMemInfoFD(emptyFD.FD(), buf[:]); !errors.Is(err, io.EOF) {
+		t.Errorf("readMemInfoFD(empty) err = %v, want io.EOF", err)
+	}
+
+	// Invalid FD returns error.
+	if _, err := readMemInfoFD(-1, buf[:]); err == nil {
+		t.Errorf("readMemInfoFD(-1) succeeded, want error")
+	}
+}
+
+func TestHostUsageThresholds(t *testing.T) {
+	// Exact integer percentage floor(used * 100 / total) >= thresholdPct.
+	if hostUsageMeetsThreshold(900, 1001, 90) {
+		t.Errorf("900/1001 (89.9%%) unexpectedly met 90%% threshold")
+	}
+	if !hostUsageMeetsThreshold(901, 1001, 90) {
+		t.Errorf("901/1001 (90.0%%) did not meet 90%% threshold")
+	}
+	if hostUsageMeetsThreshold(900, 1000, 0) || hostUsageMeetsThreshold(900, 1000, 100) || hostUsageMeetsThreshold(900, 0, 90) {
+		t.Errorf("invalid threshold or zero total should return false")
+	}
+
+	// Emergency halfway mark: 90% -> 95.0%, 99% -> 99.5%.
+	if hostUsageMeetsEmergency(949, 1000, 90) {
+		t.Errorf("94.9%% unexpectedly met 90%% emergency mark (95%%)")
+	}
+	if !hostUsageMeetsEmergency(950, 1000, 90) {
+		t.Errorf("95.0%% did not meet 90%% emergency mark (95%%)")
+	}
+	if hostUsageMeetsEmergency(994, 1000, 99) {
+		t.Errorf("99.4%% unexpectedly met 99%% emergency mark (99.5%%)")
+	}
+	if !hostUsageMeetsEmergency(995, 1000, 99) {
+		t.Errorf("99.5%% did not meet 99%% emergency mark (99.5%%)")
+	}
+
+	// Overflow safety on MaxUint64.
+	maxHalf := uint64(math.MaxUint64) / 2
+	if hostUsageMeetsThreshold(maxHalf, math.MaxUint64, 90) {
+		t.Errorf("50%% of MaxUint64 unexpectedly met 90%% threshold")
+	}
+	if !hostUsageMeetsThreshold(math.MaxUint64-1, math.MaxUint64, 99) {
+		t.Errorf("99.999%% of MaxUint64 did not meet 99%% threshold")
+	}
+	if !hostUsageMeetsEmergency(math.MaxUint64-1, math.MaxUint64, 99) {
+		t.Errorf("99.999%% of MaxUint64 did not meet 99%% emergency threshold")
+	}
+	if got := usagePercent(math.MaxUint64-1, math.MaxUint64); got != 99 {
+		t.Errorf("usagePercent(MaxUint64-1, MaxUint64) = %d, want 99", got)
+	}
+}
+
+func makeHostMemInfo(total, used uint64) HostMemInfo {
+	if used > total {
+		used = total
+	}
+	return HostMemInfo{
+		TotalBytes:     total,
+		AvailableBytes: total - used,
+		UsedBytes:      used,
+	}
+}
+
+func TestHostPressureKillAndFairnessFloor(t *testing.T) {
+	const hostTotal = 16 * gb
+	o := New(nil, Opts{
+		HostThresholdPct:    90,
+		HostMinSandboxBytes: 256 * mb,
+		KillCooldown:        200 * time.Millisecond,
+	})
+
+	var (
+		sandboxUsed uint64
+		hostInfo    HostMemInfo
+		hostReads   int
+		killed      []kernel.ThreadID
+	)
+	o.measureUsageFn = func() (uint64, error) { return sandboxUsed, nil }
+	o.measureHostFn = func() (HostMemInfo, error) {
+		hostReads++
+		return hostInfo, nil
+	}
+	o.snapshotProcsFn = func() []ProcessInfo {
+		return []ProcessInfo{
+			{PID: 1, Comm: "init", RSSBytes: 50 * mb, IsGlobalInit: true},
+			{PID: 42, Comm: "worker", RSSBytes: 400 * mb, OOMScoreAdj: 0},
+		}
+	}
+	o.killVictimFn = func(p ProcessInfo) error {
+		killed = append(killed, p.PID)
+		return nil
+	}
+	o.tryEvictFn = func() bool { return false }
+	o.isPausedFn = func() bool { return false }
+
+	now := time.Unix(3000, 0)
+
+	// 1. Fairness floor: host is at 95% (>= 90%), but this sandbox only uses
+	// 128 MB (< 256 MB floor). Must NOT kill and must NOT even read /proc/meminfo.
+	sandboxUsed = 128 * mb
+	hostInfo = makeHostMemInfo(hostTotal, hostTotal*95/100)
+	o.step(now)
+	if len(killed) != 0 {
+		t.Fatalf("killed = %v below fairness floor, want none", killed)
+	}
+	if hostReads != 0 {
+		t.Fatalf("hostReads = %d below fairness floor, want 0 (skip /proc/meminfo reads for small sandboxes)", hostReads)
+	}
+
+	// 2. Sandbox at 500 MB (>= 256 MB floor), but host is at 85% (< 90%).
+	sandboxUsed = 500 * mb
+	hostInfo = makeHostMemInfo(hostTotal, hostTotal*85/100)
+	o.step(now.Add(1 * time.Second))
+	if len(killed) != 0 {
+		t.Fatalf("killed = %v with host at 85%% (< 90%%), want none", killed)
+	}
+	if hostReads != 1 {
+		t.Fatalf("hostReads = %d, want 1", hostReads)
+	}
+
+	// 3. Sandbox at 500 MB (>= 256 MB floor) and host reaches 92% (>= 90%):
+	// kills worker (pid 42).
+	hostInfo = makeHostMemInfo(hostTotal, hostTotal*92/100)
+	o.step(now.Add(2 * time.Second))
+	if len(killed) != 1 || killed[0] != 42 {
+		t.Fatalf("killed = %v under host pressure, want [42]", killed)
+	}
+
+	// 4. Zero fairness floor allows killing even when sandboxUsed is small.
+	oZeroFloor := New(nil, Opts{
+		HostThresholdPct:    90,
+		HostMinSandboxBytes: 0,
+	})
+	var zeroFloorKilled []kernel.ThreadID
+	oZeroFloor.measureUsageFn = func() (uint64, error) { return 32 * mb, nil }
+	oZeroFloor.measureHostFn = func() (HostMemInfo, error) { return makeHostMemInfo(hostTotal, hostTotal*91/100), nil }
+	oZeroFloor.snapshotProcsFn = func() []ProcessInfo {
+		return []ProcessInfo{{PID: 77, Comm: "small-worker", RSSBytes: 20 * mb}}
+	}
+	oZeroFloor.killVictimFn = func(p ProcessInfo) error {
+		zeroFloorKilled = append(zeroFloorKilled, p.PID)
+		return nil
+	}
+	oZeroFloor.tryEvictFn = func() bool { return false }
+	oZeroFloor.isPausedFn = func() bool { return false }
+	oZeroFloor.step(now)
+	if len(zeroFloorKilled) != 1 || zeroFloorKilled[0] != 77 {
+		t.Fatalf("zeroFloorKilled = %v with HostMinSandboxBytes=0, want [77]", zeroFloorKilled)
+	}
+}
+
+func TestHostPressureProtectsPID1AndOOMScoreAdjMin(t *testing.T) {
+	const hostTotal = 16 * gb
+	o := New(nil, Opts{
+		HostThresholdPct:    90,
+		HostMinSandboxBytes: 256 * mb,
+	})
+
+	procs := []ProcessInfo{
+		{PID: 1, Comm: "init", RSSBytes: 800 * mb, OOMScoreAdj: 1000, IsGlobalInit: true},
+		{PID: 10, Comm: "supervisor", RSSBytes: 700 * mb, OOMScoreAdj: OOMScoreAdjMin},
+		{PID: 55, Comm: "child", RSSBytes: 100 * mb, OOMScoreAdj: 0},
+	}
+	var killed []kernel.ThreadID
+	o.measureUsageFn = func() (uint64, error) { return 1600 * mb, nil }
+	o.measureHostFn = func() (HostMemInfo, error) { return makeHostMemInfo(hostTotal, hostTotal*98/100), nil }
+	o.snapshotProcsFn = func() []ProcessInfo {
+		out := make([]ProcessInfo, len(procs))
+		copy(out, procs)
+		return out
+	}
+	o.killVictimFn = func(p ProcessInfo) error {
+		killed = append(killed, p.PID)
+		return nil
+	}
+	o.tryEvictFn = func() bool { return false }
+	o.isPausedFn = func() bool { return false }
+
+	now := time.Unix(3500, 0)
+	// Emergency host pressure (98%): must kill child (pid 55), never PID 1 or oom_score_adj=-1000.
+	o.step(now)
+	if len(killed) != 1 || killed[0] != 55 {
+		t.Fatalf("killed = %v, want [55]", killed)
+	}
+
+	// Only PID 1 and oom_score_adj=-1000 remain: must not kill either.
+	procs = procs[:2]
+	o.step(now.Add(1 * time.Second))
+	if len(killed) != 1 {
+		t.Fatalf("killed = %v when only protected processes remain under host pressure, want [55]", killed)
+	}
+}
+
+func TestHostPressureAntiStampedeBackoff(t *testing.T) {
+	const hostTotal = 16 * gb
+
+	t.Run("backs off after eviction grace when another sandbox relieves host RAM", func(t *testing.T) {
+		o := New(nil, Opts{
+			HostThresholdPct:    90,
+			HostMinSandboxBytes: 256 * mb,
+			KillCooldown:        200 * time.Millisecond,
+		})
+		hostInfo := makeHostMemInfo(hostTotal, hostTotal*92/100)
+		var (
+			hostReads int
+			killed    []kernel.ThreadID
+		)
+		o.measureUsageFn = func() (uint64, error) { return 500 * mb, nil }
+		o.measureHostFn = func() (HostMemInfo, error) {
+			hostReads++
+			return hostInfo, nil
+		}
+		o.snapshotProcsFn = func() []ProcessInfo {
+			return []ProcessInfo{{PID: 42, Comm: "worker", RSSBytes: 400 * mb}}
+		}
+		o.killVictimFn = func(p ProcessInfo) error {
+			killed = append(killed, p.PID)
+			return nil
+		}
+		o.tryEvictFn = func() bool { return true }
+		o.isPausedFn = func() bool { return false }
+
+		now := time.Unix(4000, 0)
+		// First step reads host (92%), starts eviction grace (20ms).
+		o.step(now)
+		if len(killed) != 0 || hostReads != 1 {
+			t.Fatalf("after first step: killed=%v hostReads=%d, want [] and 1", killed, hostReads)
+		}
+
+		// Another sandbox frees host RAM down to 70% while we are still inside
+		// defaultHostReadInterval (250ms).
+		hostInfo = makeHostMemInfo(hostTotal, hostTotal*70/100)
+
+		// Eviction grace expires at +20ms (< 250ms cache TTL): anti-stampede
+		// re-check must force a fresh host read and back off without killing.
+		o.step(now.Add(defaultEvictGrace))
+		if len(killed) != 0 {
+			t.Fatalf("killed = %v after another sandbox relieved host pressure, want none", killed)
+		}
+		if hostReads != 2 {
+			t.Fatalf("hostReads = %d, want 2 (fresh anti-stampede re-check)", hostReads)
+		}
+	})
+
+	t.Run("backs off after cooldown when another sandbox relieves host RAM", func(t *testing.T) {
+		o := New(nil, Opts{
+			HostThresholdPct:    90,
+			HostMinSandboxBytes: 256 * mb,
+			KillCooldown:        200 * time.Millisecond, // intentionally < defaultHostReadInterval (250ms)
+		})
+		hostInfo := makeHostMemInfo(hostTotal, hostTotal*92/100)
+		procs := []ProcessInfo{
+			{PID: 42, Comm: "hog1", RSSBytes: 400 * mb},
+			{PID: 43, Comm: "hog2", RSSBytes: 300 * mb},
+		}
+		var (
+			hostReads int
+			killed    []kernel.ThreadID
+		)
+		o.measureUsageFn = func() (uint64, error) { return 700 * mb, nil }
+		o.measureHostFn = func() (HostMemInfo, error) {
+			hostReads++
+			return hostInfo, nil
+		}
+		o.snapshotProcsFn = func() []ProcessInfo {
+			out := make([]ProcessInfo, len(procs))
+			copy(out, procs)
+			return out
+		}
+		o.killVictimFn = func(p ProcessInfo) error {
+			killed = append(killed, p.PID)
+			return nil
+		}
+		o.tryEvictFn = func() bool { return false }
+		o.isPausedFn = func() bool { return false }
+
+		now := time.Unix(4100, 0)
+		// Kill hog1.
+		o.step(now)
+		if len(killed) != 1 || killed[0] != 42 || hostReads != 1 {
+			t.Fatalf("after first kill: killed=%v hostReads=%d, want [42] and 1", killed, hostReads)
+		}
+		procs = procs[1:]
+
+		// Inside cooldown (+100ms): must NOT kill hog2 and must NOT re-read /proc/meminfo.
+		o.step(now.Add(100 * time.Millisecond))
+		if len(killed) != 1 || hostReads != 1 {
+			t.Fatalf("during cooldown: killed=%v hostReads=%d, want [42] and 1", killed, hostReads)
+		}
+
+		// Host pressure drops to 75% before cooldown expires (still < 250ms TTL).
+		hostInfo = makeHostMemInfo(hostTotal, hostTotal*75/100)
+		o.step(now.Add(200 * time.Millisecond))
+		if len(killed) != 1 {
+			t.Fatalf("killed = %v after cooldown when host pressure relieved, want [42]", killed)
+		}
+		if hostReads != 2 {
+			t.Fatalf("hostReads = %d, want 2 (fresh anti-stampede re-check)", hostReads)
+		}
+	})
+
+	t.Run("escalates during long cooldown only if host climbs past emergency", func(t *testing.T) {
+		o := New(nil, Opts{
+			HostThresholdPct:    90, // emergency = 95%
+			HostMinSandboxBytes: 256 * mb,
+			KillCooldown:        1 * time.Second,
+		})
+		hostInfo := makeHostMemInfo(hostTotal, hostTotal*96/100)
+		procs := []ProcessInfo{
+			{PID: 42, Comm: "hog1", RSSBytes: 400 * mb},
+			{PID: 43, Comm: "hog2", RSSBytes: 300 * mb},
+		}
+		var killed []kernel.ThreadID
+		o.measureUsageFn = func() (uint64, error) { return 700 * mb, nil }
+		o.measureHostFn = func() (HostMemInfo, error) { return hostInfo, nil }
+		o.snapshotProcsFn = func() []ProcessInfo {
+			out := make([]ProcessInfo, len(procs))
+			copy(out, procs)
+			return out
+		}
+		o.killVictimFn = func(p ProcessInfo) error {
+			killed = append(killed, p.PID)
+			return nil
+		}
+		o.tryEvictFn = func() bool { return false }
+		o.isPausedFn = func() bool { return false }
+
+		now := time.Unix(4200, 0)
+		o.step(now)
+		if len(killed) != 1 || killed[0] != 42 {
+			t.Fatalf("killed = %v, want [42]", killed)
+		}
+
+		// After hostReadInterval (+300ms, still inside 1s cooldown) with flat
+		// host usage (96% == lastKillHostUsage): do not escalate yet.
+		o.step(now.Add(300 * time.Millisecond))
+		if len(killed) != 1 {
+			t.Fatalf("killed = %v with flat host usage during cooldown, want [42]", killed)
+		}
+
+		// Host climbs further to 98% (> lastKillHostUsage) at +600ms: escalate,
+		// skip recently-killed pid 42, kill hog2 (pid 43).
+		hostInfo = makeHostMemInfo(hostTotal, hostTotal*98/100)
+		o.step(now.Add(600 * time.Millisecond))
+		if len(killed) != 2 || killed[1] != 43 {
+			t.Fatalf("killed = %v after host emergency climb, want [42 43]", killed)
+		}
+	})
+}
+
+func TestHostPressureRateLimit(t *testing.T) {
+	const hostTotal = 16 * gb
+	o := New(nil, Opts{
+		HostThresholdPct:    90,
+		HostMinSandboxBytes: 256 * mb,
+	})
+	var hostReads int
+	o.measureUsageFn = func() (uint64, error) { return 500 * mb, nil }
+	o.measureHostFn = func() (HostMemInfo, error) {
+		hostReads++
+		return makeHostMemInfo(hostTotal, hostTotal*70/100), nil
+	}
+	o.isPausedFn = func() bool { return false }
+
+	base := time.Unix(4500, 0)
+	// Rapid checks every 50ms over 200ms should only perform 1 host read.
+	for i := 0; i < 5; i++ {
+		o.step(base.Add(time.Duration(i) * 50 * time.Millisecond))
+	}
+	if hostReads != 1 {
+		t.Fatalf("hostReads = %d over 200ms (< %v interval), want 1", hostReads, defaultHostReadInterval)
+	}
+
+	// At +250ms, cache expires and a second host read occurs.
+	o.step(base.Add(defaultHostReadInterval))
+	if hostReads != 2 {
+		t.Fatalf("hostReads = %d at %v, want 2", hostReads, defaultHostReadInterval)
+	}
+}
+
+func TestHostOnlyModeAndDualMode(t *testing.T) {
+	const hostTotal = 16 * gb
+
+	t.Run("host-only mode defaults CheckInterval and uses host total for oom_score_adj", func(t *testing.T) {
+		o := New(nil, Opts{
+			MemoryLimitBytes:    0,
+			ThresholdPct:        0,
+			HostThresholdPct:    90,
+			HostMinSandboxBytes: 256 * mb,
+		})
+		if o.CheckInterval != DefaultHostCheckInterval {
+			t.Errorf("CheckInterval = %v, want %v", o.CheckInterval, DefaultHostCheckInterval)
+		}
+		var killed []kernel.ThreadID
+		o.measureUsageFn = func() (uint64, error) { return 600 * mb, nil }
+		o.measureHostFn = func() (HostMemInfo, error) { return makeHostMemInfo(hostTotal, hostTotal*91/100), nil }
+		o.snapshotProcsFn = func() []ProcessInfo {
+			return []ProcessInfo{
+				{PID: 10, Comm: "big-neutral", RSSBytes: 400 * mb, OOMScoreAdj: 0},
+				// With scoreTotalMem falling back to hostTotal (16 GiB),
+				// adj=+100 adds 1.6 GiB worth of pages, outweighing pid 10.
+				{PID: 11, Comm: "smaller-high-adj", RSSBytes: 100 * mb, OOMScoreAdj: 100},
+			}
+		}
+		o.killVictimFn = func(p ProcessInfo) error {
+			killed = append(killed, p.PID)
+			return nil
+		}
+		o.tryEvictFn = func() bool { return false }
+		o.isPausedFn = func() bool { return false }
+
+		o.step(time.Unix(5000, 0))
+		if len(killed) != 1 || killed[0] != 11 {
+			t.Fatalf("killed = %v, want [11] (oom_score_adj scaled by host TotalBytes)", killed)
+		}
+	})
+
+	t.Run("dual mode supports both sandbox_limit and host_pressure triggers", func(t *testing.T) {
+		o := New(nil, Opts{
+			MemoryLimitBytes:    1000 * mb,
+			ThresholdPct:        85, // sandbox threshold = 850 MB
+			HostThresholdPct:    90,
+			HostMinSandboxBytes: 256 * mb,
+			KillCooldown:        200 * time.Millisecond,
+		})
+		if o.CheckInterval != DefaultCheckInterval {
+			t.Errorf("CheckInterval = %v, want %v", o.CheckInterval, DefaultCheckInterval)
+		}
+
+		var (
+			sandboxUsed uint64
+			hostInfo    = makeHostMemInfo(hostTotal, hostTotal*92/100)
+			hostReads   int
+			killed      []kernel.ThreadID
+		)
+		o.measureUsageFn = func() (uint64, error) { return sandboxUsed, nil }
+		o.measureHostFn = func() (HostMemInfo, error) {
+			hostReads++
+			return hostInfo, nil
+		}
+		o.snapshotProcsFn = func() []ProcessInfo {
+			return []ProcessInfo{
+				{PID: 42, Comm: "worker1", RSSBytes: 300 * mb},
+				{PID: 43, Comm: "worker2", RSSBytes: 200 * mb},
+			}
+		}
+		o.killVictimFn = func(p ProcessInfo) error {
+			killed = append(killed, p.PID)
+			return nil
+		}
+		o.tryEvictFn = func() bool { return false }
+		o.isPausedFn = func() bool { return false }
+
+		now := time.Unix(5100, 0)
+
+		// 1. Sandbox exceeds its own threshold (900 MB >= 850 MB): triggers
+		// sandbox_limit directly without reading /proc/meminfo.
+		sandboxUsed = 900 * mb
+		o.step(now)
+		if len(killed) != 1 || killed[0] != 42 || o.lastKillTrigger != triggerSandboxLimit {
+			t.Fatalf("sandbox trigger: killed=%v trigger=%v, want [42] sandbox_limit", killed, o.lastKillTrigger)
+		}
+		if hostReads != 0 {
+			t.Fatalf("hostReads = %d when sandbox threshold already fired, want 0", hostReads)
+		}
+
+		// 2. Sandbox drops to 400 MB (< 850 MB sandbox threshold, >= 256 MB
+		// fairness floor) while host is at 92%: after cooldown, triggers
+		// host_pressure!
+		sandboxUsed = 400 * mb
+		o.step(now.Add(1 * time.Second))
+		if len(killed) != 2 || o.lastKillTrigger != triggerHostPressure {
+			t.Fatalf("host trigger: killed=%v trigger=%v, want 2 kills with host_pressure", killed, o.lastKillTrigger)
+		}
+		if hostReads != 1 {
+			t.Fatalf("hostReads = %d, want 1", hostReads)
+		}
+	})
+}
+
+func TestHostMeminfoFDLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "meminfo")
+	if err := os.WriteFile(path, []byte("MemTotal: 1000000 kB\nMemAvailable: 500000 kB\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+	rawFD, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("unix.Open failed: %v", err)
+	}
+	memFD := fd.New(rawFD)
+
+	o := New(nil, Opts{
+		HostThresholdPct:    90,
+		HostMinSandboxBytes: 100 * mb,
+		HostMeminfoFD:       memFD,
+		CheckInterval:       5 * time.Millisecond,
+	})
+	var checks atomic.Int64
+	o.measureUsageFn = func() (uint64, error) {
+		checks.Add(1)
+		return 200 * mb, nil
+	}
+	o.isPausedFn = func() bool { return false }
+
+	// Start, wait for check, Stop (preserves FD for save/resume).
+	o.Start()
+	deadline := time.Now().Add(time.Second)
+	for checks.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if checks.Load() == 0 {
+		t.Fatal("expected at least one check in host-only mode")
+	}
+	o.Stop()
+
+	// FD must still be open after Stop (save-with-resume lifecycle).
+	if _, err := unix.FcntlInt(uintptr(rawFD), unix.F_GETFD, 0); err != nil {
+		t.Fatalf("host meminfo FD closed prematurely on Stop(): %v", err)
+	}
+
+	// Restart works with the preserved FD.
+	before := checks.Load()
+	o.Start()
+	deadline = time.Now().Add(time.Second)
+	for checks.Load() == before && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if checks.Load() == before {
+		t.Fatal("expected check after restart in host-only mode")
+	}
+
+	// ReleaseHostMeminfoFD transfers ownership cleanly for checkpoint restore.
+	transferred := o.ReleaseHostMeminfoFD()
+	if transferred == nil || transferred.FD() != rawFD {
+		t.Fatalf("ReleaseHostMeminfoFD() = %v, want fd %d", transferred, rawFD)
+	}
+	// Closing the old OOMKiller must not close the transferred FD.
+	o.Close()
+	if _, err := unix.FcntlInt(uintptr(rawFD), unix.F_GETFD, 0); err != nil {
+		t.Fatalf("transferred FD closed by old OOMKiller.Close(): %v", err)
+	}
+
+	// New OOMKiller takes ownership, observes live pread pressure, and Close()
+	// closes the underlying FD.
+	if err := os.WriteFile(path, []byte("MemTotal: 1000000 kB\nMemAvailable: 50000 kB\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile pressure update failed: %v", err)
+	}
+	o2 := New(nil, Opts{
+		HostThresholdPct:    90,
+		HostMinSandboxBytes: 100 * mb,
+		HostMeminfoFD:       transferred,
+	})
+	var killed []kernel.ThreadID
+	o2.measureUsageFn = func() (uint64, error) { return 200 * mb, nil }
+	o2.snapshotProcsFn = func() []ProcessInfo {
+		return []ProcessInfo{{PID: 88, Comm: "hog", RSSBytes: 150 * mb}}
+	}
+	o2.killVictimFn = func(p ProcessInfo) error {
+		killed = append(killed, p.PID)
+		return nil
+	}
+	o2.tryEvictFn = func() bool { return false }
+	o2.isPausedFn = func() bool { return false }
+	o2.step(time.Unix(6000, 0))
+	if len(killed) != 1 || killed[0] != 88 {
+		t.Fatalf("live pread kill = %v, want [88]", killed)
+	}
+
+	o2.Close()
+	o2.Close() // idempotent
+	if _, err := unix.FcntlInt(uintptr(rawFD), unix.F_GETFD, 0); !errors.Is(err, unix.EBADF) {
+		t.Errorf("F_GETFD after Close() err = %v, want EBADF", err)
+	}
 }

@@ -378,11 +378,20 @@ func (r *restorer) restore(l *Loader) error {
 	}
 
 	// Start the old watchdog before replacing it with a new one below.
+	// Detach any pre-opened host /proc/meminfo FD before installing seccomp
+	// filters (which unmount /proc and forbid openat) so the restored kernel's
+	// OOMKiller can reuse it.
 	l.watchdog.Start()
+	var hostMeminfoFD *fd.FD
 	if l.oomKiller != nil {
-		l.oomKiller.Stop()
+		hostMeminfoFD = l.oomKiller.ReleaseHostMeminfoFD()
 		l.oomKiller = nil
 	}
+	defer func() {
+		if hostMeminfoFD != nil {
+			_ = hostMeminfoFD.Close()
+		}
+	}()
 
 	// Release the kernel and replace it with a new one that will be restored into.
 	var oldNvidiaDriverVersion nvconf.DriverVersion
@@ -564,7 +573,8 @@ func (r *restorer) restore(l *Loader) error {
 	// Change the loader fields to reflect the changes made when restoring.
 	l.watchdog.Stop()
 	l.watchdog = dog
-	l.oomKiller = newOOMKiller(l.k, l.root.conf)
+	l.oomKiller = newOOMKiller(l.k, l.root.conf, hostMeminfoFD)
+	hostMeminfoFD = nil
 	l.root.procArgs = kernel.CreateProcessArgs{}
 	l.sandboxID = l.root.cid
 

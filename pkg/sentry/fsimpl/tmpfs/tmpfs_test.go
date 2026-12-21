@@ -16,6 +16,7 @@ package tmpfs
 
 import (
 	"fmt"
+	"math"
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -363,4 +364,366 @@ func TestMountOptionsEnforcement(t *testing.T) {
 	if !linuxerr.Equals(linuxerr.ENOSPC, err) {
 		t.Fatalf("second write got err %v, want ENOSPC", err)
 	}
+}
+
+func TestStatFSInodes(t *testing.T) {
+	ctx := contexttest.Context(t)
+	creds := auth.CredentialsFromContext(ctx)
+
+	origTotalHostMem := totalHostMem
+	defer SetTotalHostMem(origTotalHostMem)
+
+	const (
+		hostMem4GiB      = 4096 * 1024 * 1024
+		unboundedDefault = uint64(math.MaxInt64 / hostarch.PageSize)
+	)
+
+	tests := []struct {
+		name              string
+		hostMem           uint64
+		disableDefaultLim bool
+		opts              string
+		wantFiles         uint64
+		wantFilesFree     uint64
+		wantErr           bool
+	}{
+		{
+			name:          "default with host memory",
+			hostMem:       hostMem4GiB,
+			wantFiles:     hostMem4GiB / hostarch.PageSize / 2,
+			wantFilesFree: hostMem4GiB/hostarch.PageSize/2 - 1,
+		},
+		{
+			name:          "default with zero host memory",
+			hostMem:       0,
+			wantFiles:     unboundedDefault,
+			wantFilesFree: unboundedDefault - 1,
+		},
+		{
+			name:          "default with sub-two-page host memory",
+			hostMem:       hostarch.PageSize,
+			wantFiles:     unboundedDefault,
+			wantFilesFree: unboundedDefault - 1,
+		},
+		{
+			name:              "disable default size limit",
+			hostMem:           hostMem4GiB,
+			disableDefaultLim: true,
+			wantFiles:         unboundedDefault,
+			wantFilesFree:     unboundedDefault - 1,
+		},
+		{
+			name:              "disable default size limit with size option",
+			hostMem:           hostMem4GiB,
+			disableDefaultLim: true,
+			opts:              "size=1M",
+			wantFiles:         unboundedDefault,
+			wantFilesFree:     unboundedDefault - 1,
+		},
+		{
+			name:              "disable default size limit with explicit nr_inodes",
+			hostMem:           hostMem4GiB,
+			disableDefaultLim: true,
+			opts:              "nr_inodes=12345",
+			wantFiles:         12345,
+			wantFilesFree:     12344,
+		},
+		{
+			name:          "explicit nr_inodes=0",
+			hostMem:       hostMem4GiB,
+			opts:          "nr_inodes=0",
+			wantFiles:     0,
+			wantFilesFree: 0,
+		},
+		{
+			name:          "explicit nr_inodes=0 overrides earlier nr_inodes",
+			hostMem:       hostMem4GiB,
+			opts:          "nr_inodes=100,nr_inodes=0",
+			wantFiles:     0,
+			wantFilesFree: 0,
+		},
+		{
+			name:          "explicit nr_inodes overrides earlier nr_inodes=0",
+			hostMem:       hostMem4GiB,
+			opts:          "nr_inodes=0,nr_inodes=100",
+			wantFiles:     100,
+			wantFilesFree: 99,
+		},
+		{
+			name:    "nr_inodes percentage fails",
+			hostMem: hostMem4GiB,
+			opts:    "nr_inodes=10%",
+			wantErr: true,
+		},
+		{
+			name:    "invalid nr_inodes fails",
+			hostMem: hostMem4GiB,
+			opts:    "nr_inodes=invalid",
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			SetTotalHostMem(tt.hostMem)
+
+			vfsObj := &vfs.VirtualFilesystem{}
+			if err := vfsObj.Init(ctx); err != nil {
+				t.Fatalf("VFS init: %v", err)
+			}
+			vfsObj.MustRegisterFilesystemType("tmpfs", FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{
+				AllowUserMount: true,
+			})
+
+			mntns, err := vfsObj.NewMountNamespace(ctx, creds, "", "tmpfs", &vfs.MountOptions{
+				GetFilesystemOptions: vfs.GetFilesystemOptions{
+					Data: tt.opts,
+					InternalData: FilesystemOpts{
+						DisableDefaultSizeLimit: tt.disableDefaultLim,
+					},
+				},
+			}, nil)
+			if tt.wantErr {
+				if err == nil {
+					mntns.DecRef(ctx)
+					t.Fatalf("expected mount to fail for opts %q", tt.opts)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("mount failed for opts %q: %v", tt.opts, err)
+			}
+			defer mntns.DecRef(ctx)
+
+			root := mntns.Root(ctx)
+			defer root.DecRef(ctx)
+
+			st, err := vfsObj.StatFSAt(ctx, creds, &vfs.PathOperation{
+				Root:  root,
+				Start: root,
+			})
+			if err != nil {
+				t.Fatalf("StatFSAt failed: %v", err)
+			}
+			if st.Files != tt.wantFiles {
+				t.Errorf("Files = %d, want %d", st.Files, tt.wantFiles)
+			}
+			if st.FilesFree != tt.wantFilesFree {
+				t.Errorf("FilesFree = %d, want %d", st.FilesFree, tt.wantFilesFree)
+			}
+		})
+	}
+}
+
+func TestInodeLimitEnforcementAndAccounting(t *testing.T) {
+	ctx := contexttest.Context(t)
+	creds := auth.CredentialsFromContext(ctx)
+
+	origTotalHostMem := totalHostMem
+	defer SetTotalHostMem(origTotalHostMem)
+	SetTotalHostMem(4096 * 1024 * 1024)
+
+	t.Run("explicit nr_inodes limit", func(t *testing.T) {
+		vfsObj := &vfs.VirtualFilesystem{}
+		if err := vfsObj.Init(ctx); err != nil {
+			t.Fatalf("VFS init: %v", err)
+		}
+		vfsObj.MustRegisterFilesystemType("tmpfs", FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{
+			AllowUserMount: true,
+		})
+		// Root directory consumes 1 inode, leaving room for 1 additional file.
+		mntns, err := vfsObj.NewMountNamespace(ctx, creds, "", "tmpfs", &vfs.MountOptions{
+			GetFilesystemOptions: vfs.GetFilesystemOptions{
+				Data: "nr_inodes=2",
+			},
+		}, nil)
+		if err != nil {
+			t.Fatalf("mount failed: %v", err)
+		}
+		defer mntns.DecRef(ctx)
+		root := mntns.Root(ctx)
+		defer root.DecRef(ctx)
+
+		fd1, err := vfsObj.OpenAt(ctx, creds, &vfs.PathOperation{
+			Root:  root,
+			Start: root,
+			Path:  fspath.Parse("f1"),
+		}, &vfs.OpenOptions{
+			Flags: linux.O_RDWR | linux.O_CREAT | linux.O_EXCL,
+			Mode:  0644,
+		})
+		if err != nil {
+			t.Fatalf("creating f1 failed: %v", err)
+		}
+
+		st, err := vfsObj.StatFSAt(ctx, creds, &vfs.PathOperation{Root: root, Start: root})
+		if err != nil {
+			fd1.DecRef(ctx)
+			t.Fatalf("StatFSAt failed: %v", err)
+		}
+		if st.Files != 2 || st.FilesFree != 0 {
+			fd1.DecRef(ctx)
+			t.Fatalf("after f1 create: got (Files=%d, FilesFree=%d), want (2, 0)", st.Files, st.FilesFree)
+		}
+
+		if _, err := vfsObj.OpenAt(ctx, creds, &vfs.PathOperation{
+			Root:  root,
+			Start: root,
+			Path:  fspath.Parse("f2"),
+		}, &vfs.OpenOptions{
+			Flags: linux.O_RDWR | linux.O_CREAT | linux.O_EXCL,
+			Mode:  0644,
+		}); !linuxerr.Equals(linuxerr.ENOSPC, err) {
+			fd1.DecRef(ctx)
+			t.Fatalf("creating f2 got err %v, want ENOSPC", err)
+		}
+
+		fd1.DecRef(ctx)
+		mntCtx := vfs.WithMountNamespace(ctx, mntns)
+		if err := vfsObj.UnlinkAt(mntCtx, creds, &vfs.PathOperation{
+			Root:  root,
+			Start: root,
+			Path:  fspath.Parse("f1"),
+		}); err != nil {
+			t.Fatalf("unlinking f1 failed: %v", err)
+		}
+
+		st, err = vfsObj.StatFSAt(ctx, creds, &vfs.PathOperation{Root: root, Start: root})
+		if err != nil {
+			t.Fatalf("StatFSAt after unlink failed: %v", err)
+		}
+		if st.Files != 2 || st.FilesFree != 1 {
+			t.Fatalf("after f1 unlink: got (Files=%d, FilesFree=%d), want (2, 1)", st.Files, st.FilesFree)
+		}
+	})
+
+	t.Run("explicit nr_inodes=0 allows unlimited creation", func(t *testing.T) {
+		vfsObj := &vfs.VirtualFilesystem{}
+		if err := vfsObj.Init(ctx); err != nil {
+			t.Fatalf("VFS init: %v", err)
+		}
+		vfsObj.MustRegisterFilesystemType("tmpfs", FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{
+			AllowUserMount: true,
+		})
+		mntns, err := vfsObj.NewMountNamespace(ctx, creds, "", "tmpfs", &vfs.MountOptions{
+			GetFilesystemOptions: vfs.GetFilesystemOptions{
+				Data: "nr_inodes=0",
+			},
+		}, nil)
+		if err != nil {
+			t.Fatalf("mount failed: %v", err)
+		}
+		defer mntns.DecRef(ctx)
+		root := mntns.Root(ctx)
+		defer root.DecRef(ctx)
+
+		fd, err := vfsObj.OpenAt(ctx, creds, &vfs.PathOperation{
+			Root:  root,
+			Start: root,
+			Path:  fspath.Parse("f1"),
+		}, &vfs.OpenOptions{
+			Flags: linux.O_RDWR | linux.O_CREAT | linux.O_EXCL,
+			Mode:  0644,
+		})
+		if err != nil {
+			t.Fatalf("creating f1 failed: %v", err)
+		}
+		fd.DecRef(ctx)
+
+		st, err := vfsObj.StatFSAt(ctx, creds, &vfs.PathOperation{Root: root, Start: root})
+		if err != nil {
+			t.Fatalf("StatFSAt failed: %v", err)
+		}
+		if st.Files != 0 || st.FilesFree != 0 {
+			t.Fatalf("nr_inodes=0: got (Files=%d, FilesFree=%d), want (0, 0)", st.Files, st.FilesFree)
+		}
+	})
+
+	t.Run("disable default size limit tracks create and unlink", func(t *testing.T) {
+		vfsObj := &vfs.VirtualFilesystem{}
+		if err := vfsObj.Init(ctx); err != nil {
+			t.Fatalf("VFS init: %v", err)
+		}
+		vfsObj.MustRegisterFilesystemType("tmpfs", FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{
+			AllowUserMount: true,
+		})
+		mntns, err := vfsObj.NewMountNamespace(ctx, creds, "", "tmpfs", &vfs.MountOptions{
+			GetFilesystemOptions: vfs.GetFilesystemOptions{
+				InternalData: FilesystemOpts{
+					DisableDefaultSizeLimit: true,
+				},
+			},
+		}, nil)
+		if err != nil {
+			t.Fatalf("mount failed: %v", err)
+		}
+		defer mntns.DecRef(ctx)
+		root := mntns.Root(ctx)
+		defer root.DecRef(ctx)
+
+		stBefore, err := vfsObj.StatFSAt(ctx, creds, &vfs.PathOperation{Root: root, Start: root})
+		if err != nil {
+			t.Fatalf("StatFSAt before failed: %v", err)
+		}
+		if stBefore.Files == 0 || stBefore.FilesFree == 0 {
+			t.Fatalf("got zero inode counts: Files=%d, FilesFree=%d", stBefore.Files, stBefore.FilesFree)
+		}
+
+		fd, err := vfsObj.OpenAt(ctx, creds, &vfs.PathOperation{
+			Root:  root,
+			Start: root,
+			Path:  fspath.Parse("f1"),
+		}, &vfs.OpenOptions{
+			Flags: linux.O_RDWR | linux.O_CREAT | linux.O_EXCL,
+			Mode:  0644,
+		})
+		if err != nil {
+			t.Fatalf("creating f1 failed: %v", err)
+		}
+
+		stAfter, err := vfsObj.StatFSAt(ctx, creds, &vfs.PathOperation{Root: root, Start: root})
+		if err != nil {
+			fd.DecRef(ctx)
+			t.Fatalf("StatFSAt after create failed: %v", err)
+		}
+		if stAfter.Files != stBefore.Files || stAfter.FilesFree != stBefore.FilesFree-1 {
+			fd.DecRef(ctx)
+			t.Fatalf("after create: got (Files=%d, FilesFree=%d), want (%d, %d)",
+				stAfter.Files, stAfter.FilesFree, stBefore.Files, stBefore.FilesFree-1)
+		}
+
+		fd.DecRef(ctx)
+		mntCtx := vfs.WithMountNamespace(ctx, mntns)
+		if err := vfsObj.UnlinkAt(mntCtx, creds, &vfs.PathOperation{
+			Root:  root,
+			Start: root,
+			Path:  fspath.Parse("f1"),
+		}); err != nil {
+			t.Fatalf("unlinking f1 failed: %v", err)
+		}
+
+		stUnlinked, err := vfsObj.StatFSAt(ctx, creds, &vfs.PathOperation{Root: root, Start: root})
+		if err != nil {
+			t.Fatalf("StatFSAt after unlink failed: %v", err)
+		}
+		if stUnlinked.FilesFree != stBefore.FilesFree {
+			t.Fatalf("after unlink: FilesFree=%d, want %d", stUnlinked.FilesFree, stBefore.FilesFree)
+		}
+	})
+
+	t.Run("statFS clamps underflow", func(t *testing.T) {
+		fs := filesystem{
+			maxSizeInPages: 4,
+			maxInodes:      4,
+			pagesUsed:      atomicbitops.FromUint64(10),
+			inodesUsed:     atomicbitops.FromUint64(10),
+		}
+		st := fs.statFS()
+		if st.BlocksFree != 0 || st.BlocksAvailable != 0 {
+			t.Errorf("got (BlocksFree=%d, BlocksAvailable=%d), want (0, 0)", st.BlocksFree, st.BlocksAvailable)
+		}
+		if st.FilesFree != 0 {
+			t.Errorf("got FilesFree=%d, want 0", st.FilesFree)
+		}
+	})
 }

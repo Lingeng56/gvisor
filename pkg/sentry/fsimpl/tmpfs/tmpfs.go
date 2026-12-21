@@ -213,11 +213,20 @@ func getDefaultSizeLimit(disable bool) uint64 {
 }
 
 func getDefaultInodeLimit(disable bool) uint64 {
-	if disable {
-		return 0
-	}
+	// As per tmpfs(5), the default inode limit is half the number of physical
+	// RAM pages. See mm/shmem.c:shmem_default_max_inodes().
+	defaultInodeLimit := totalHostMem / hostarch.PageSize / 2
 
-	return totalHostMem / hostarch.PageSize / 2
+	if disable || defaultInodeLimit == 0 {
+		// The inode limit is used to populate statfs(2) results. If Linux tmpfs
+		// has no inode limit (e.g. SB_KERNMOUNT), statfs(2) returns f_files ==
+		// f_ffree == 0. However, many applications treat this as having 0 free
+		// inodes. To work around this, return a very large but non-zero inode
+		// limit matching the default unbounded block limit, chosen to ensure that
+		// it does not overflow int64.
+		return math.MaxInt64 / hostarch.PageSize
+	}
+	return defaultInodeLimit
 }
 
 // GetFilesystem implements vfs.FilesystemType.GetFilesystem.
@@ -505,13 +514,18 @@ func (fs *filesystem) statFS() linux.Statfs {
 	// If size is set for tmpfs return set values.
 	st.Blocks = fs.maxSizeInPages
 	pagesUsed := fs.pagesUsed.Load()
-	st.BlocksFree = fs.maxSizeInPages - pagesUsed
-	st.BlocksAvailable = fs.maxSizeInPages - pagesUsed
+	if pagesUsed >= fs.maxSizeInPages {
+		st.BlocksFree = 0
+		st.BlocksAvailable = 0
+	} else {
+		st.BlocksFree = fs.maxSizeInPages - pagesUsed
+		st.BlocksAvailable = fs.maxSizeInPages - pagesUsed
+	}
 
 	// If nr_inodes is set for tmpfs return set values.
 	st.Files = fs.maxInodes
 	inodesUsed := fs.inodesUsed.Load()
-	if fs.maxInodes == 0 {
+	if fs.maxInodes == 0 || inodesUsed >= fs.maxInodes {
 		st.FilesFree = 0
 	} else {
 		st.FilesFree = fs.maxInodes - inodesUsed

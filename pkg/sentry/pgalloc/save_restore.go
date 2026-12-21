@@ -140,12 +140,14 @@ func (f *MemoryFile) importMetadataProto(pb *pgallocpb.MemoryFileMetadataProto) 
 	f.chunks.Store(&chunks)
 
 	f.memAcct.RemoveAll()
+	f.allocatedBytes = 0
 	for _, s := range pb.MemAcct {
 		f.memAcct.InsertRange(memmap.FileRange{Start: s.Start, End: s.End}, memAcctInfo{
 			kind:           usage.MemoryKind(s.Kind),
 			memCgID:        s.MemCgId,
 			knownCommitted: s.KnownCommitted,
 		})
+		f.allocatedBytes += s.End - s.Start
 	}
 	f.unfreeSmall.RemoveAll()
 	for _, s := range pb.UnfreeSmall {

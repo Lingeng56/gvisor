@@ -379,6 +379,10 @@ func (r *restorer) restore(l *Loader) error {
 
 	// Start the old watchdog before replacing it with a new one below.
 	l.watchdog.Start()
+	if l.oomKiller != nil {
+		l.oomKiller.Stop()
+		l.oomKiller = nil
+	}
 
 	// Release the kernel and replace it with a new one that will be restored into.
 	var oldNvidiaDriverVersion nvconf.DriverVersion
@@ -560,6 +564,7 @@ func (r *restorer) restore(l *Loader) error {
 	// Change the loader fields to reflect the changes made when restoring.
 	l.watchdog.Stop()
 	l.watchdog = dog
+	l.oomKiller = newOOMKiller(l.k, l.root.conf)
 	l.root.procArgs = kernel.CreateProcessArgs{}
 	l.sandboxID = l.root.cid
 
@@ -773,6 +778,14 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *control.SaveRe
 	}
 	if err := l.setTPUDeviceRemapMetadata(saveOpts); err != nil {
 		return err
+	}
+
+	oom := l.oomKiller
+	if oom != nil {
+		oom.Stop()
+		if saveOpts.Resume {
+			defer oom.Start()
+		}
 	}
 
 	state := control.State{

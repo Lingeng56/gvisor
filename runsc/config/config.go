@@ -397,6 +397,13 @@ type Config struct {
 	// AppHugePages enables support for application huge pages.
 	AppHugePages bool `flag:"app-huge-pages"`
 
+	// GuestOOMThresholdPct is the percentage of the sandbox memory limit at
+	// which the in-sentry guest OOM killer activates and terminates the
+	// highest-scoring eligible guest thread group before the host cgroup OOM
+	// killer terminates the entire sentry. 0 disables the guest OOM killer.
+	// Valid non-zero values are in [50, 99].
+	GuestOOMThresholdPct int `flag:"guest-oom-threshold-pct"`
+
 	// NVProxy enables support for Nvidia GPUs.
 	NVProxy bool `flag:"nvproxy"`
 
@@ -649,6 +656,9 @@ func (c *Config) Validate() error {
 	}
 	if unsupported := allowedCaps & ^nvconf.SupportedDriverCaps; unsupported != 0 {
 		return fmt.Errorf("--nvproxy-allowed-driver-capabilities=%q: unsupported capabilities: %v", c.NVProxyAllowedDriverCapabilities, unsupported)
+	}
+	if c.GuestOOMThresholdPct != 0 && (c.GuestOOMThresholdPct < 50 || c.GuestOOMThresholdPct >= 100) {
+		return fmt.Errorf("guest-oom-threshold-pct must be 0 (disabled) or between 50 and 99, got: %d", c.GuestOOMThresholdPct)
 	}
 	return nil
 }

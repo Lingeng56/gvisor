@@ -99,6 +99,7 @@ go_library(
         "//pkg/sentry/kernel/version",
         "//pkg/sentry/limits",
         "//pkg/sentry/loader",
+        "//pkg/sentry/oomkiller",
         "//pkg/sentry/pgalloc",
         "//pkg/sentry/platform",
         "//pkg/sentry/platform/platforms",

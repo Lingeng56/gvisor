@@ -43,6 +43,9 @@ func TestDefault(t *testing.T) {
 	if c.UseNetworkProxy() {
 		t.Errorf("UseNetworkProxy()=true, want false")
 	}
+	if c.GuestOOMThresholdPct != 0 {
+		t.Errorf("GuestOOMThresholdPct=%d, want 0", c.GuestOOMThresholdPct)
+	}
 
 	// All defaults doesn't require setting flags.
 	flags := c.ToFlags()
@@ -437,6 +440,41 @@ func TestValidationFail(t *testing.T) {
 				"platform_device_path": "kvm=/dev/kvm,kvm=/dev/kvm2",
 			},
 			error: "names platform \"kvm\" more than once",
+		},
+		{
+			name: "guest-oom-threshold-pct:negative",
+			flags: map[string]string{
+				"guest-oom-threshold-pct": "-1",
+			},
+			error: "guest-oom-threshold-pct must be 0 (disabled) or between 50 and 99",
+		},
+		{
+			name: "guest-oom-threshold-pct:too-low-1",
+			flags: map[string]string{
+				"guest-oom-threshold-pct": "1",
+			},
+			error: "guest-oom-threshold-pct must be 0 (disabled) or between 50 and 99",
+		},
+		{
+			name: "guest-oom-threshold-pct:too-low-49",
+			flags: map[string]string{
+				"guest-oom-threshold-pct": "49",
+			},
+			error: "guest-oom-threshold-pct must be 0 (disabled) or between 50 and 99",
+		},
+		{
+			name: "guest-oom-threshold-pct:100",
+			flags: map[string]string{
+				"guest-oom-threshold-pct": "100",
+			},
+			error: "guest-oom-threshold-pct must be 0 (disabled) or between 50 and 99",
+		},
+		{
+			name: "guest-oom-threshold-pct:over-100",
+			flags: map[string]string{
+				"guest-oom-threshold-pct": "150",
+			},
+			error: "guest-oom-threshold-pct must be 0 (disabled) or between 50 and 99",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1161,4 +1199,47 @@ func TestSignalUnkillablePolicy(t *testing.T) {
 		}()
 		_ = SignalUnkillablePolicy(-1).String()
 	})
+}
+
+func TestGuestOOMThresholdPctValid(t *testing.T) {
+	for _, tc := range []struct {
+		val      string
+		want     int
+		wantFlag bool
+	}{
+		{val: "0", want: 0, wantFlag: false},
+		{val: "50", want: 50, wantFlag: true},
+		{val: "85", want: 85, wantFlag: true},
+		{val: "90", want: 90, wantFlag: true},
+		{val: "99", want: 99, wantFlag: true},
+	} {
+		t.Run(tc.val, func(t *testing.T) {
+			testFlags := flag.NewFlagSet("test", flag.ContinueOnError)
+			RegisterFlags(testFlags)
+			if tc.wantFlag {
+				if err := testFlags.Set("guest-oom-threshold-pct", tc.val); err != nil {
+					t.Fatalf("Set(guest-oom-threshold-pct=%q) failed: %v", tc.val, err)
+				}
+			}
+			c, err := NewFromFlags(testFlags)
+			if err != nil {
+				t.Fatalf("NewFromFlags() failed: %v", err)
+			}
+			if c.GuestOOMThresholdPct != tc.want {
+				t.Errorf("GuestOOMThresholdPct = %d, want %d", c.GuestOOMThresholdPct, tc.want)
+			}
+			c.RootDir = ""
+			flags := c.ToFlags()
+			found := false
+			wantStr := fmt.Sprintf("--guest-oom-threshold-pct=%d", tc.want)
+			for _, f := range flags {
+				if f == wantStr {
+					found = true
+				}
+			}
+			if found != tc.wantFlag {
+				t.Errorf("ToFlags() = %v; contains %q = %v, want %v", flags, wantStr, found, tc.wantFlag)
+			}
+		})
+	}
 }

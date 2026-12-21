@@ -58,6 +58,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/version"
 	"gvisor.dev/gvisor/pkg/sentry/loader"
+	"gvisor.dev/gvisor/pkg/sentry/oomkiller"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
 	_ "gvisor.dev/gvisor/pkg/sentry/platform/platforms" // register all platforms.
@@ -228,6 +229,8 @@ type Loader struct {
 	root containerInfo
 
 	watchdog *watchdog.Watchdog
+
+	oomKiller *oomkiller.OOMKiller
 
 	// stopSignalForwarding disables forwarding of signals to the sandboxed
 	// container. It should be called when a sandbox is destroyed.
@@ -958,6 +961,7 @@ func New(args Args) (*Loader, error) {
 		return nil, fmt.Errorf("setting watchdog action: %w", err)
 	}
 	l.watchdog = watchdog.New(l.k, dogOpts)
+	l.oomKiller = newOOMKiller(l.k, args.Conf)
 
 	// Populate the default limit set: it needs getrlimit(2), which the seccomp
 	// filters later deny.
@@ -1140,6 +1144,9 @@ func (l *Loader) Destroy() {
 	if l.stopSignalForwarding != nil {
 		l.stopSignalForwarding()
 	}
+	if l.oomKiller != nil {
+		l.oomKiller.Stop()
+	}
 	l.watchdog.Stop()
 
 	ctx := l.k.SupervisorContext()
@@ -1281,6 +1288,20 @@ func createMemoryFile(appHugePages bool, hostTHP HostTHP) (*pgalloc.MemoryFile, 
 		return nil, fmt.Errorf("error creating pgalloc.MemoryFile: %w", err)
 	}
 	return mf, nil
+}
+
+func newOOMKiller(k *kernel.Kernel, conf *config.Config) *oomkiller.OOMKiller {
+	if conf.GuestOOMThresholdPct <= 0 {
+		return nil
+	}
+	if usage.MaximumTotalMemoryBytes == 0 {
+		log.Warningf("Guest OOM killer requested (--guest-oom-threshold-pct=%d), but sandbox has no memory limit; disabling guest OOM killer", conf.GuestOOMThresholdPct)
+		return nil
+	}
+	return oomkiller.New(k, oomkiller.Opts{
+		MemoryLimitBytes: usage.MaximumTotalMemoryBytes,
+		ThresholdPct:     conf.GuestOOMThresholdPct,
+	})
 }
 
 // installSeccompFilters installs sandbox seccomp filters with the host.
@@ -1486,6 +1507,9 @@ func (l *Loader) run() error {
 
 	log.Infof("Process should have started...")
 	l.watchdog.Start()
+	if l.oomKiller != nil {
+		l.oomKiller.Start()
+	}
 	if err := l.k.Start(); err != nil {
 		return err
 	}

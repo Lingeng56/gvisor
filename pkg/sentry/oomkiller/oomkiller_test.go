@@ -1387,3 +1387,57 @@ func TestLargeVictimTeardownProtectsSmallDaemon(t *testing.T) {
 		}
 	})
 }
+
+func TestSelectVictimProtectsAncestorsOverLeafTools(t *testing.T) {
+	const total = 16 * gb
+
+	t.Run("prefers leaf tool over larger parent harness chain", func(t *testing.T) {
+		procs := []ProcessInfo{
+			{PID: 1, Comm: "init", RSSBytes: 10 * mb, IsGlobalInit: true},
+			{PID: 2, ParentPID: 1, Comm: "adx-execd", RSSBytes: 25 * mb},
+			{PID: 10, ParentPID: 2, Comm: "run.sh", RSSBytes: 5 * mb},
+			{PID: 11, ParentPID: 10, Comm: "custom-agent", RSSBytes: 500 * mb},
+			{PID: 20, ParentPID: 11, Comm: "bash", RSSBytes: 5 * mb},
+			{PID: 21, ParentPID: 20, Comm: "pytest", RSSBytes: 250 * mb},
+		}
+		victim, _, ok := SelectVictim(procs, total)
+		if !ok {
+			t.Fatalf("SelectVictim returned ok=false")
+		}
+		if victim.PID != 21 {
+			t.Fatalf("SelectVictim picked pid=%d (%s), want leaf tool pid=21 (pytest)", victim.PID, victim.Comm)
+		}
+	})
+
+	t.Run("still kills runaway parent consuming >=50pct of limit even with tiny child", func(t *testing.T) {
+		procs := []ProcessInfo{
+			{PID: 1, Comm: "init", RSSBytes: 10 * mb, IsGlobalInit: true},
+			{PID: 2, ParentPID: 1, Comm: "adx-execd", RSSBytes: 25 * mb},
+			{PID: 11, ParentPID: 2, Comm: "leaky-parent", RSSBytes: 10 * gb},
+			{PID: 21, ParentPID: 11, Comm: "sleep", RSSBytes: 2 * mb},
+		}
+		victim, _, ok := SelectVictim(procs, total)
+		if !ok {
+			t.Fatalf("SelectVictim returned ok=false")
+		}
+		if victim.PID != 11 {
+			t.Fatalf("SelectVictim picked pid=%d (%s), want leaky-parent pid=11", victim.PID, victim.Comm)
+		}
+	})
+
+	t.Run("picks largest leaf when multiple tool leaves exist", func(t *testing.T) {
+		procs := []ProcessInfo{
+			{PID: 2, ParentPID: 1, Comm: "adx-execd", RSSBytes: 25 * mb},
+			{PID: 11, ParentPID: 2, Comm: "claude", RSSBytes: 400 * mb},
+			{PID: 21, ParentPID: 11, Comm: "helper", RSSBytes: 200 * mb},
+			{PID: 22, ParentPID: 11, Comm: "rustc", RSSBytes: 6 * gb},
+		}
+		victim, _, ok := SelectVictim(procs, total)
+		if !ok {
+			t.Fatalf("SelectVictim returned ok=false")
+		}
+		if victim.PID != 22 {
+			t.Fatalf("SelectVictim picked pid=%d (%s), want largest leaf pid=22 (rustc)", victim.PID, victim.Comm)
+		}
+	})
+}

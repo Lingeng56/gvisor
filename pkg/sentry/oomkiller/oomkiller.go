@@ -190,6 +190,10 @@ type ProcessInfo struct {
 	// PID is the thread group ID in the root PID namespace.
 	PID kernel.ThreadID
 
+	// ParentPID is the parent thread group's ID in the root PID namespace, or 0
+	// if unknown / global init.
+	ParentPID kernel.ThreadID
+
 	// Comm is the thread group leader's process name, used for diagnostics.
 	Comm string
 
@@ -303,19 +307,76 @@ func BadnessScore(p ProcessInfo, totalMemBytes uint64) (int64, bool) {
 
 // SelectVictim chooses the highest-scoring eligible guest process to terminate.
 //
-// Ties in badness score are broken deterministically in favor of:
+// Ancestor protection: when an eligible process has one or more eligible
+// descendants in the process tree (e.g. an execd supervisor, shell launcher, or
+// agent harness supervising tool subprocesses), descendants are strictly
+// preferred over their ancestors unless the ancestor itself accounts for at
+// least half of totalMemBytes (preventing a leaking parent with a tiny idle
+// child from escaping termination).
+//
+// Within the same tier, ties in badness score are broken deterministically in
+// favor of:
 //  1. Higher oom_score_adj (more willing to be killed).
 //  2. Higher RSS (larger memory reclaim).
 //  3. Higher PID (prefer killing younger child processes over older parents).
 func SelectVictim(procs []ProcessInfo, totalMemBytes uint64) (ProcessInfo, int64, bool) {
-	var (
-		best      ProcessInfo
-		bestScore int64
-		found     bool
-	)
+	parentByPID := make(map[kernel.ThreadID]kernel.ThreadID, len(procs))
+	for _, p := range procs {
+		if p.PID > 0 && p.ParentPID > 0 {
+			parentByPID[p.PID] = p.ParentPID
+		}
+	}
+
+	type scoredProc struct {
+		proc  ProcessInfo
+		score int64
+	}
+	eligible := make([]scoredProc, 0, len(procs))
 	for _, p := range procs {
 		score, ok := BadnessScore(p, totalMemBytes)
 		if !ok {
+			continue
+		}
+		eligible = append(eligible, scoredProc{proc: p, score: score})
+	}
+	if len(eligible) == 0 {
+		return ProcessInfo{}, 0, false
+	}
+
+	hasEligibleDescendant := make(map[kernel.ThreadID]bool, len(eligible))
+	maxHops := len(procs) + 1
+	for _, sp := range eligible {
+		cur := sp.proc.ParentPID
+		for hops := 0; cur > 1 && hops < maxHops; hops++ {
+			if hasEligibleDescendant[cur] {
+				break
+			}
+			hasEligibleDescendant[cur] = true
+			next, ok := parentByPID[cur]
+			if !ok || next == cur {
+				break
+			}
+			cur = next
+		}
+	}
+
+	var (
+		best          ProcessInfo
+		bestScore     int64
+		found         bool
+		fallback      ProcessInfo
+		fallbackScore int64
+		foundFallback bool
+	)
+	for _, sp := range eligible {
+		p, score := sp.proc, sp.score
+		if !foundFallback || isWorseVictim(p, score, fallback, fallbackScore) {
+			fallback = p
+			fallbackScore = score
+			foundFallback = true
+		}
+		demoteAncestor := hasEligibleDescendant[p.PID] && (totalMemBytes == 0 || p.RSSBytes < totalMemBytes/2)
+		if demoteAncestor {
 			continue
 		}
 		if !found || isWorseVictim(p, score, best, bestScore) {
@@ -324,7 +385,10 @@ func SelectVictim(procs []ProcessInfo, totalMemBytes uint64) (ProcessInfo, int64
 			found = true
 		}
 	}
-	return best, bestScore, found
+	if found {
+		return best, bestScore, true
+	}
+	return fallback, fallbackScore, foundFallback
 }
 
 func isWorseVictim(cand ProcessInfo, candScore int64, best ProcessInfo, bestScore int64) bool {
@@ -991,8 +1055,13 @@ func (o *OOMKiller) snapshotProcesses() []ProcessInfo {
 		if rss == 0 {
 			continue
 		}
+		var parentPID kernel.ThreadID
+		if parent := leader.Parent(); parent != nil {
+			parentPID = parent.TGIDInRoot()
+		}
 		procs = append(procs, ProcessInfo{
 			PID:          pid,
+			ParentPID:    parentPID,
 			Comm:         leader.Name(),
 			RSSBytes:     rss,
 			OOMScoreAdj:  oomScoreAdj,

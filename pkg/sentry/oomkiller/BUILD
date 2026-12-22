@@ -8,12 +8,12 @@ package(
 go_library(
     name = "oomkiller",
     srcs = [
+        "cgroup_stat.go",
         "meminfo.go",
         "oomkiller.go",
     ],
     visibility = ["//:sandbox"],
     deps = [
-        "//pkg/abi/linux",
         "//pkg/fd",
         "//pkg/hostarch",
         "//pkg/log",
@@ -34,7 +34,10 @@ go_test(
     deps = [
         "//pkg/fd",
         "//pkg/hostarch",
+        "//pkg/memutil",
         "//pkg/sentry/kernel",
+        "//pkg/sentry/pgalloc",
+        "//pkg/sentry/usage",
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )

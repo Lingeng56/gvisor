@@ -179,3 +179,17 @@ go_test(
     srcs = ["state_file_inventory_test.go"],
     embed = [":container"],
 )
+
+go_test(
+    name = "update_memory_limit_test",
+    size = "small",
+    srcs = ["update_memory_limit_test.go"],
+    embed = [":container"],
+    deps = [
+        "//pkg/control/server",
+        "//runsc/boot",
+        "//runsc/cgroup",
+        "//runsc/sandbox",
+        "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
+    ],
+)

@@ -150,6 +150,10 @@ const (
 	// ContMgrGetNetworkConfig returns the network interfaces and routes applied
 	// during the creation of root container.
 	ContMgrGetNetworkConfig = "containerManager.GetNetworkConfig"
+
+	// ContMgrUpdateMemoryLimit updates the sandbox's effective finite cgroup
+	// memory limit (e.g. after `runsc update --memory`).
+	ContMgrUpdateMemoryLimit = "containerManager.UpdateMemoryLimit"
 )
 
 const (
@@ -1362,5 +1366,23 @@ func (cm *containerManager) GetNetworkConfig(_ *struct{}, networkArgs *CreateLin
 	if networkArgs == nil {
 		log.Debugf("networks args is nil")
 	}
+	return nil
+}
+
+// UpdateMemoryLimitArgs holds arguments to UpdateMemoryLimit.
+type UpdateMemoryLimitArgs struct {
+	// MemoryLimitBytes is the updated finite sandbox memory limit in bytes, or
+	// 0 when the sandbox has no finite memory limit.
+	MemoryLimitBytes uint64
+}
+
+// UpdateMemoryLimit updates the sandbox's finite memory limit and refreshes
+// in-sentry guest OOM protection thresholds.
+func (cm *containerManager) UpdateMemoryLimit(args *UpdateMemoryLimitArgs, _ *struct{}) error {
+	if args == nil {
+		return fmt.Errorf("cannot update memory limit with nil args")
+	}
+	log.Infof("containerManager.UpdateMemoryLimit: limit=%d bytes", args.MemoryLimitBytes)
+	cm.l.updateMemoryLimit(args.MemoryLimitBytes)
 	return nil
 }

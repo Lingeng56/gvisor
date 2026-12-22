@@ -1067,3 +1067,69 @@ func TestSealedMapping(t *testing.T) {
 	defer mm2.DecUsers(ctx)
 	wantError(t, linuxerr.EPERM, "child MUnmap(sealed)", mm2.MUnmap(ctx, sealedAddr, hostarch.PageSize))
 }
+
+func TestResidentSetSizeBreakdown(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+
+	// 1. Map and fault 3 private anonymous pages (backed by mm.mf).
+	const anonSize = 3 * hostarch.PageSize
+	anonAddr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:   anonSize,
+		Private:  true,
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatalf("MMap(anon) got err %v want nil", err)
+	}
+	if _, err := mm.CopyOut(ctx, anonAddr, bytes.Repeat([]byte{'A'}, anonSize), usermem.IOOpts{}); err != nil {
+		t.Fatalf("CopyOut(anon) got err %v want nil", err)
+	}
+
+	// 2. Map and fault 5 pages backed by a distinct external memmap.File (not
+	// mm.mf), mirroring direct host-FD Gofer mappings.
+	const extSize = 5 * hostarch.PageSize
+	extFD, err := memutil.CreateMemFD("ext-test", 0)
+	if err != nil {
+		t.Fatalf("CreateMemFD failed: %v", err)
+	}
+	extFile := os.NewFile(uintptr(extFD), "ext-test")
+	extMF, err := pgalloc.NewMemoryFile(extFile, pgalloc.MemoryFileOpts{DisableMemoryAccounting: true})
+	if err != nil {
+		extFile.Close()
+		t.Fatalf("NewMemoryFile failed: %v", err)
+	}
+	defer extMF.Destroy()
+	fr, err := extMF.Allocate(extSize, pgalloc.AllocOpts{})
+	if err != nil {
+		t.Fatalf("extMF.Allocate failed: %v", err)
+	}
+	mappable := NewSpecialMappable("ext_mapping", extMF, fr)
+	defer mappable.DecRef(ctx)
+
+	extAddr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:          extSize,
+		MappingIdentity: mappable,
+		Mappable:        mappable,
+		Private:         false,
+		Perms:           hostarch.Read,
+		MaxPerms:        hostarch.Read,
+	})
+	if err != nil {
+		t.Fatalf("MMap(ext) got err %v want nil", err)
+	}
+	readBuf := make([]byte, extSize)
+	if _, err := mm.CopyIn(ctx, extAddr, readBuf, usermem.IOOpts{}); err != nil {
+		t.Fatalf("CopyIn(ext) got err %v want nil", err)
+	}
+
+	gotMF, gotExt := mm.ResidentSetSizeBreakdown()
+	if gotMF != anonSize || gotExt != extSize {
+		t.Fatalf("ResidentSetSizeBreakdown() = (%d, %d), want (%d, %d)", gotMF, gotExt, anonSize, extSize)
+	}
+	if gotTotal := mm.ResidentSetSize(); gotTotal != anonSize+extSize {
+		t.Fatalf("ResidentSetSize() = %d, want %d", gotTotal, anonSize+extSize)
+	}
+}

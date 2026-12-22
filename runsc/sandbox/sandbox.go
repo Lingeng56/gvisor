@@ -1410,7 +1410,6 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args, startSyn
 	}
 	cmd.Args = append(cmd.Args, "--total-host-memory", strconv.FormatUint(totalSysMem, 10))
 
-	mem := totalSysMem
 	if s.CgroupJSON.Cgroup != nil {
 		cpuNum, cpuQuota, cpuPeriod, err := calculateCPUNum(s.CgroupJSON.Cgroup, conf.CPUNumFromQuota)
 		if err != nil {
@@ -1424,15 +1423,23 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args, startSyn
 			cmd.Args = append(cmd.Args, "--cpu-period", strconv.FormatInt(cpuPeriod, 10))
 		}
 
-		memLimit, err := s.CgroupJSON.Cgroup.MemoryLimit()
-		if err != nil {
-			return fmt.Errorf("getting memory limit from cgroups: %v", err)
-		}
-		if memLimit < mem {
-			mem = memLimit
+		if conf.GuestOOMThresholdPct > 0 || conf.GuestOOMHostThresholdPct > 0 {
+			memStatPath := filepath.Join(s.CgroupJSON.Cgroup.MakePath("memory"), "memory.stat")
+			if f, err := os.Open(memStatPath); err != nil {
+				log.Warningf("Failed to open cgroup memory.stat %q for guest OOM verification: %v", memStatPath, err)
+			} else {
+				donations.DonateAndClose("cgroup-memstat-fd", f)
+			}
 		}
 	}
+	mem, sandboxMemLimit, err := resolveMemoryLimits(s.CgroupJSON.Cgroup, totalSysMem)
+	if err != nil {
+		return err
+	}
 	cmd.Args = append(cmd.Args, "--total-memory", strconv.FormatUint(mem, 10))
+	if sandboxMemLimit > 0 {
+		cmd.Args = append(cmd.Args, "--sandbox-memory-limit", strconv.FormatUint(sandboxMemLimit, 10))
+	}
 
 	if args.Attached {
 		// Kill sandbox if parent process exits in attached mode.
@@ -1529,6 +1536,42 @@ func spawnFDParking(ring *os.File, pid int) error {
 			}
 		}
 	}()
+	return nil
+}
+
+// resolveMemoryLimits computes both the total memory reported to the guest
+// (--total-memory, initialized from host RAM and capped by any lower cgroup
+// limit) and the explicit finite sandbox memory limit (--sandbox-memory-limit,
+// 0 when there is no cgroup or the cgroup memory limit is unlimited).
+func resolveMemoryLimits(cg cgroup.Cgroup, totalSysMem uint64) (totalMem uint64, sandboxMemLimit uint64, err error) {
+	totalMem = totalSysMem
+	if cg == nil {
+		return totalMem, 0, nil
+	}
+	memLimit, err := cg.MemoryLimit()
+	if err != nil {
+		return 0, 0, fmt.Errorf("getting memory limit from cgroups: %v", err)
+	}
+	if cgroup.IsFiniteMemoryLimit(memLimit) {
+		sandboxMemLimit = memLimit
+	}
+	if memLimit < totalMem {
+		totalMem = memLimit
+	}
+	return totalMem, sandboxMemLimit, nil
+}
+
+// UpdateMemoryLimit notifies the running sandbox sentry of an updated finite
+// cgroup memory limit (0 means unlimited) so in-sentry monitors such as the
+// guest OOM killer refresh their thresholds.
+func (s *Sandbox) UpdateMemoryLimit(limitBytes uint64) error {
+	log.Debugf("Update memory limit for sandbox %q: %d bytes", s.ID, limitBytes)
+	args := &boot.UpdateMemoryLimitArgs{
+		MemoryLimitBytes: limitBytes,
+	}
+	if err := s.call(boot.ContMgrUpdateMemoryLimit, args, nil); err != nil {
+		return fmt.Errorf("updating memory limit in sandbox %q: %w", s.ID, err)
+	}
 	return nil
 }
 

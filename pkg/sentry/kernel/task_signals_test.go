@@ -15,6 +15,7 @@
 package kernel
 
 import (
+	"errors"
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -439,5 +440,75 @@ func TestDumpGoroutinesSignal(t *testing.T) {
 		if task.pendingSignals.pendingSet.Load() == 0 && initTG.pendingSignals.pendingSet.Load() == 0 {
 			t.Errorf("SIGUSR1 was not delivered to globalInit when dumpGoroutinesSignal is 0")
 		}
+	}
+}
+
+func TestSendExternalOOMKillThreadGroupRespectsProtection(t *testing.T) {
+	taskSet := &TaskSet{}
+	pidns := &PIDNamespace{owner: taskSet}
+	taskSet.Root = pidns
+	k := &Kernel{
+		tasks:          taskSet,
+		cgroupRegistry: sharedFakeRegistry,
+	}
+
+	newTG := func(pid ThreadID) (*ThreadGroup, *Task) {
+		tg := &ThreadGroup{
+			pidns:          pidns,
+			signalHandlers: NewSignalHandlers(),
+		}
+		tg.pidWithinNS.Store(int32(pid))
+		task := &Task{k: k}
+		task.tg = tg
+		tg.leader = task
+		prefix := ""
+		task.logPrefix.Store(&prefix)
+		// Block all signals so canReceiveSignalLocked returns false without
+		// trying to interrupt an uninitialized task platform, while still
+		// queuing the signal in pendingSignals when delivery proceeds.
+		task.signalMask.Store(^uint64(0))
+		return tg, task
+	}
+
+	initTG, initTask := newTG(initTID)
+	k.globalInit = initTG
+
+	// 1. Global init is always protected even with oom_score_adj == 1000.
+	if err := initTask.SetOOMScoreAdj(1000); err != nil {
+		t.Fatalf("initTask.SetOOMScoreAdj(1000): %v", err)
+	}
+	if err := k.SendExternalOOMKillThreadGroup(initTG, -1000); !errors.Is(err, ErrOOMVictimProtected) {
+		t.Fatalf("SendExternalOOMKillThreadGroup(globalInit) = %v, want ErrOOMVictimProtected", err)
+	}
+	if initTask.pendingSignals.pendingSet.Load() != 0 || initTG.pendingSignals.pendingSet.Load() != 0 {
+		t.Fatalf("SIGKILL queued for globalInit despite protection")
+	}
+
+	// 2. Worker that changes oom_score_adj to -1000 before delivery receives no signal.
+	protectedTG, protectedTask := newTG(10)
+	if err := protectedTask.SetOOMScoreAdj(0); err != nil {
+		t.Fatalf("protectedTask.SetOOMScoreAdj(0): %v", err)
+	}
+	if err := protectedTask.SetOOMScoreAdj(-1000); err != nil {
+		t.Fatalf("protectedTask.SetOOMScoreAdj(-1000): %v", err)
+	}
+	if err := k.SendExternalOOMKillThreadGroup(protectedTG, -1000); !errors.Is(err, ErrOOMVictimProtected) {
+		t.Fatalf("SendExternalOOMKillThreadGroup(protected) = %v, want ErrOOMVictimProtected", err)
+	}
+	if protectedTask.pendingSignals.pendingSet.Load() != 0 || protectedTG.pendingSignals.pendingSet.Load() != 0 {
+		t.Fatalf("SIGKILL queued for newly protected thread group")
+	}
+
+	// 3. Unprotected worker receives SIGKILL.
+	victimTG, victimTask := newTG(20)
+	if err := victimTask.SetOOMScoreAdj(0); err != nil {
+		t.Fatalf("victimTask.SetOOMScoreAdj(0): %v", err)
+	}
+	if err := k.SendExternalOOMKillThreadGroup(victimTG, -1000); err != nil {
+		t.Fatalf("SendExternalOOMKillThreadGroup(unprotected) = %v, want nil", err)
+	}
+	killBit := linux.SignalSetOf(linux.SIGKILL)
+	if (victimTask.pendingSignals.pendingSet.Load()|victimTG.pendingSignals.pendingSet.Load())&uint64(killBit) == 0 {
+		t.Fatalf("SIGKILL was not queued for unprotected victim")
 	}
 }

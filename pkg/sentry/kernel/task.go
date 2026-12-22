@@ -949,11 +949,16 @@ func (t *Task) OOMScoreAdj() int32 {
 
 // SetOOMScoreAdj sets the task's thread group's OOM score adjustment. The
 // value should be between -1000 and 1000 inclusive.
+//
+// Synchronized with the thread group's signal mutex so concurrent OOM SIGKILL
+// delivery cannot race with a task marking itself protected.
 func (t *Task) SetOOMScoreAdj(adj int32) error {
 	if adj > 1000 || adj < -1000 {
 		return linuxerr.EINVAL
 	}
+	sh := t.tg.signalLock()
 	t.tg.oomScoreAdj.Store(adj)
+	sh.mu.Unlock()
 	return nil
 }
 

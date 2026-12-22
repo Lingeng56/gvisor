@@ -679,12 +679,31 @@ func (c *Container) Update(res *specs.LinuxResources) error {
 		if cg == nil {
 			return fmt.Errorf("cgroup cannot be nil")
 		}
-		if err := cg.Update(res); err != nil {
-			// set back to original
-			if err2 := cg.Update(c.Spec.Linux.Resources); err2 != nil {
-				return fmt.Errorf("setting back cgroup configs failed due to error: %v, your state file and actual configs might be inconsistent", err2)
+		var prevRes *specs.LinuxResources
+		if c.Spec != nil && c.Spec.Linux != nil {
+			prevRes = c.Spec.Linux.Resources
+		}
+		rollbackCgroup := func(origErr error) error {
+			if err2 := cg.Update(prevRes); err2 != nil {
+				return fmt.Errorf("setting back cgroup configs failed due to error: %v, your state file and actual configs might be inconsistent (original error: %v)", err2, origErr)
 			}
-			return err
+			return origErr
+		}
+		if err := cg.Update(res); err != nil {
+			return rollbackCgroup(err)
+		}
+		if hasMemoryLimitUpdate(res) {
+			memLimit, err := cg.MemoryLimit()
+			if err != nil {
+				return rollbackCgroup(fmt.Errorf("getting updated memory limit from cgroups: %w", err))
+			}
+			var sandboxMemLimit uint64
+			if cgroup.IsFiniteMemoryLimit(memLimit) {
+				sandboxMemLimit = memLimit
+			}
+			if err := c.Sandbox.UpdateMemoryLimit(sandboxMemLimit); err != nil {
+				return rollbackCgroup(fmt.Errorf("updating sandbox memory limit: %w", err))
+			}
 		}
 	}
 
@@ -695,6 +714,21 @@ func (c *Container) Update(res *specs.LinuxResources) error {
 	}
 	defer c.Saver.unlock()
 	return c.saveLocked()
+}
+
+func hasMemoryLimitUpdate(res *specs.LinuxResources) bool {
+	if res == nil {
+		return false
+	}
+	if res.Memory != nil && res.Memory.Limit != nil {
+		return true
+	}
+	if res.Unified != nil {
+		if _, ok := res.Unified["memory.max"]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // Execute runs the specified command in the container. It returns the PID of

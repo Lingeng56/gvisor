@@ -27,7 +27,10 @@ import (
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/fd"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/memutil"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+	"gvisor.dev/gvisor/pkg/sentry/usage"
 )
 
 const (
@@ -1440,4 +1443,522 @@ func TestSelectVictimProtectsAncestorsOverLeafTools(t *testing.T) {
 			t.Fatalf("SelectVictim picked pid=%d (%s), want largest leaf pid=22 (rustc)", victim.PID, victim.Comm)
 		}
 	})
+
+	t.Run("preserves ancestor link through protected intermediate launcher", func(t *testing.T) {
+		// 2 GiB sandbox under host pressure: agent (500 MiB) -> launcher
+		// (oom_score_adj=-1000, RSS=0 retained for parent link) -> tool (250 MiB).
+		const sandboxLimit = 2 * gb
+		procs := []ProcessInfo{
+			{PID: 1, Comm: "init", IsGlobalInit: true},
+			{PID: 10, ParentPID: 1, Comm: "agent", RSSBytes: 500 * mb},
+			{PID: 20, ParentPID: 10, OOMScoreAdj: OOMScoreAdjMin},
+			{PID: 30, ParentPID: 20, Comm: "tool", RSSBytes: 250 * mb},
+		}
+		victim, _, ok := SelectVictim(procs, sandboxLimit)
+		if !ok {
+			t.Fatalf("SelectVictim returned ok=false")
+		}
+		if victim.PID != 30 {
+			t.Fatalf("SelectVictim picked pid=%d (%s), want tool pid=30", victim.PID, victim.Comm)
+		}
+	})
+}
+
+func TestParseCgroupMemStat(t *testing.T) {
+	t.Run("cgroup v2 format", func(t *testing.T) {
+		raw := []byte("anon 33554432\nfile 268435456\nshmem 104857600\nfile_mapped 106954752\ninactive_file 163577856\nfile_dirty 4194304\nfile_writeback 1048576\n")
+		st, err := ParseCgroupMemStat(raw)
+		if err != nil {
+			t.Fatalf("ParseCgroupMemStat(v2): %v", err)
+		}
+		if st.AnonBytes != 32*mb || st.FileBytes != 256*mb || st.ShmemBytes != 100*mb ||
+			st.FileMappedBytes != 102*mb || !st.HasFileMapped || st.InactiveFileBytes != 156*mb ||
+			st.FileDirtyBytes != 5*mb {
+			t.Fatalf("unexpected v2 stat: %+v", st)
+		}
+		// Active file = 256 - 156 = 100 MiB; pinned = shmem(100) + dirty(5) = 105 MiB.
+		if got := st.ActiveOrPinnedFileBytes(); got != 105*mb {
+			t.Errorf("ActiveOrPinnedFileBytes() = %d, want %d", got, 105*mb)
+		}
+		if got := st.WorkingSetBytes(); got != 137*mb {
+			t.Errorf("WorkingSetBytes() = %d, want %d", got, 137*mb)
+		}
+	})
+
+	t.Run("cgroup v1 prefers hierarchical total counters", func(t *testing.T) {
+		raw := []byte("cache 10485760\nrss 5242880\nmapped_file 2097152\ninactive_file 1048576\nshmem 1048576\ndirty 0\nwriteback 0\ntotal_cache 209715200\ntotal_rss 31457280\ntotal_mapped_file 125829120\ntotal_inactive_file 104857600\ntotal_shmem 52428800\ntotal_dirty 2097152\ntotal_writeback 1048576\n")
+		st, err := ParseCgroupMemStat(raw)
+		if err != nil {
+			t.Fatalf("ParseCgroupMemStat(v1): %v", err)
+		}
+		if st.AnonBytes != 30*mb || st.FileBytes != 200*mb || st.ShmemBytes != 50*mb ||
+			st.FileMappedBytes != 120*mb || !st.HasFileMapped || st.InactiveFileBytes != 100*mb ||
+			st.FileDirtyBytes != 3*mb {
+			t.Fatalf("unexpected v1 stat: %+v", st)
+		}
+		if got := st.WorkingSetBytes(); got != 130*mb {
+			t.Errorf("WorkingSetBytes() = %d, want %d", got, 130*mb)
+		}
+	})
+
+	t.Run("malformed file returns error", func(t *testing.T) {
+		if _, err := ParseCgroupMemStat([]byte("unrelated 123\n")); err == nil {
+			t.Errorf("expected error for missing recognized counters")
+		}
+	})
+
+	t.Run("readCgroupMemStatFD rereads live updates via pread64", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "memory.stat")
+		if err := os.WriteFile(path, []byte("anon 10485760\nfile 20971520\nshmem 20971520\nfile_mapped 20971520\n"), 0644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		f, err := fd.Open(path, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			t.Fatalf("fd.Open: %v", err)
+		}
+		defer f.Close()
+		var buf [cgroupMemstatReadBufSize]byte
+		st1, err := readCgroupMemStatFD(f.FD(), buf[:])
+		if err != nil {
+			t.Fatalf("first readCgroupMemStatFD: %v", err)
+		}
+		if st1.FileBytes != 20*mb {
+			t.Fatalf("st1.FileBytes = %d, want %d", st1.FileBytes, 20*mb)
+		}
+		if err := os.WriteFile(path, []byte("anon 10485760\nfile 268435456\nshmem 20971520\nfile_mapped 268435456\n"), 0644); err != nil {
+			t.Fatalf("second WriteFile: %v", err)
+		}
+		st2, err := readCgroupMemStatFD(f.FD(), buf[:])
+		if err != nil {
+			t.Fatalf("second readCgroupMemStatFD: %v", err)
+		}
+		if st2.FileBytes != 256*mb {
+			t.Fatalf("st2.FileBytes = %d, want %d", st2.FileBytes, 256*mb)
+		}
+	})
+}
+
+func TestVerifyMappedBytesAndVictimSelectionInflation(t *testing.T) {
+	t.Run("sparse 1 GiB Gofer mapping with 1 page touched does not cross threshold", func(t *testing.T) {
+		// 1 GiB Gofer translation in Mapped, but host cgroup shows only
+		// 20 MiB MemoryFile + 30 MiB Go anon actually resident.
+		st := CgroupMemStat{
+			AnonBytes:       30 * mb,
+			FileBytes:       20*mb + 4096,
+			ShmemBytes:      20 * mb,
+			FileMappedBytes: 20*mb + 4096,
+			HasFileMapped:   true,
+		}
+		verified := verifyMappedBytes(20*mb, 30*mb, 1*gb, st)
+		if verified != 4096 {
+			t.Fatalf("verifyMappedBytes = %d, want 4096", verified)
+		}
+		// Total effective usage (~50 MiB) stays well below both 90% of 1 GiB
+		// and the 256 MiB host-pressure fairness floor.
+		effectiveUsage := 20*mb + 30*mb + verified
+		if effectiveUsage >= 256*mb {
+			t.Fatalf("effectiveUsage = %d, want < 256 MiB", effectiveUsage)
+		}
+	})
+
+	t.Run("buffered inactive_file page cache does not falsely verify untouched mmap", func(t *testing.T) {
+		st := CgroupMemStat{
+			AnonBytes:         30 * mb,
+			FileBytes:         900 * mb, // 20 MiB shmem + 880 MiB clean inactive_file
+			ShmemBytes:        20 * mb,
+			InactiveFileBytes: 880 * mb,
+			FileMappedBytes:   20 * mb,
+			HasFileMapped:     true,
+		}
+		if verified := verifyMappedBytes(20*mb, 30*mb, 1*gb, st); verified != 0 {
+			t.Fatalf("verifyMappedBytes = %d, want 0", verified)
+		}
+	})
+
+	t.Run("genuinely faulted host file mapping is counted", func(t *testing.T) {
+		st := CgroupMemStat{
+			AnonBytes:       30 * mb,
+			FileBytes:       970 * mb, // 20 MiB shmem + 950 MiB active mapped file
+			ShmemBytes:      20 * mb,
+			FileMappedBytes: 970 * mb,
+			HasFileMapped:   true,
+		}
+		verified := verifyMappedBytes(20*mb, 30*mb, 1*gb, st)
+		if verified != 950*mb {
+			t.Fatalf("verifyMappedBytes = %d, want %d", verified, 950*mb)
+		}
+	})
+
+	t.Run("victim selection discounts sparse Gofer mapping inflation", func(t *testing.T) {
+		// Reader touched 1 page of a 1 GiB Gofer file (mfRSS=4 MiB, extRSS=1 GiB);
+		// Leaker committed 920 MiB anonymous memory (mfRSS=920 MiB, extRSS=0).
+		readerRSS := effectiveProcessRSS(4*mb, 1*gb, 1*gb, 4096)
+		leakerRSS := effectiveProcessRSS(920*mb, 0, 1*gb, 4096)
+		if readerRSS >= 10*mb {
+			t.Fatalf("readerRSS = %d, want < 10 MiB after inflation adjustment", readerRSS)
+		}
+		procs := []ProcessInfo{
+			{PID: 10, Comm: "reader", RSSBytes: readerRSS},
+			{PID: 20, Comm: "leaker", RSSBytes: leakerRSS},
+		}
+		victim, _, ok := SelectVictim(procs, 1*gb)
+		if !ok || victim.PID != 20 {
+			t.Fatalf("SelectVictim = (pid=%d, ok=%v), want leaker pid=20", victim.PID, ok)
+		}
+
+		// Conversely, when the 950 MiB file mapping IS genuinely faulted in on
+		// the host, the file reader's effective RSS reflects it and is chosen.
+		realReaderRSS := effectiveProcessRSS(4*mb, 1*gb, 1*gb, 950*mb)
+		smallRSS := effectiveProcessRSS(50*mb, 0, 1*gb, 950*mb)
+		procs2 := []ProcessInfo{
+			{PID: 10, Comm: "real-reader", RSSBytes: realReaderRSS},
+			{PID: 20, Comm: "small-worker", RSSBytes: smallRSS},
+		}
+		victim2, _, ok2 := SelectVictim(procs2, 1*gb)
+		if !ok2 || victim2.PID != 10 {
+			t.Fatalf("SelectVictim = (pid=%d, ok=%v), want real-reader pid=10", victim2.PID, ok2)
+		}
+	})
+
+	t.Run("measureUsage ignores unverified Mapped inflation when cgroup stat FD is nil or shows no file residency", func(t *testing.T) {
+		if err := usage.Init(); err != nil {
+			t.Fatalf("usage.Init: %v", err)
+		}
+		memFD, err := memutil.CreateMemFD("oom-measure-test", 0)
+		if err != nil {
+			t.Fatalf("CreateMemFD: %v", err)
+		}
+		memFile := os.NewFile(uintptr(memFD), "oom-measure-test")
+		mf, err := pgalloc.NewMemoryFile(memFile, pgalloc.MemoryFileOpts{DisableMemoryAccounting: true})
+		if err != nil {
+			memFile.Close()
+			t.Fatalf("NewMemoryFile: %v", err)
+		}
+		defer mf.Destroy()
+
+		k := &kernel.Kernel{}
+		k.SetMemoryFile(mf)
+
+		// Inflate usage.MemoryAccounting.Mapped by 1 GiB without faulting host pages.
+		const fakeMapped = 1 * gb
+		usage.MemoryAccounting.Inc(fakeMapped, usage.Mapped, 0)
+		defer usage.MemoryAccounting.Dec(fakeMapped, usage.Mapped, 0)
+
+		// Without cgroup stat FD, unverified Mapped does not inflate usage.
+		oNoFD := New(k, Opts{MemoryLimitBytes: 1 * gb, ThresholdPct: 90})
+		uNoFD, err := oNoFD.measureUsage()
+		if err != nil {
+			t.Fatalf("measureUsage(no FD): %v", err)
+		}
+		if uNoFD >= 512*mb {
+			t.Fatalf("measureUsage(no FD) = %d, want < 512 MiB (unverified Mapped must not inflate)", uNoFD)
+		}
+
+		// With cgroup stat showing only committed Go runtime memory, usage stays below threshold.
+		oWithStat := New(k, Opts{MemoryLimitBytes: 1 * gb, ThresholdPct: 90})
+		oWithStat.measureCgroupStatFn = func() (CgroupMemStat, error) {
+			return CgroupMemStat{
+				AnonBytes:       32 * mb,
+				FileBytes:       4096,
+				FileMappedBytes: 4096,
+				HasFileMapped:   true,
+			}, nil
+		}
+		uVerified, err := oWithStat.measureUsage()
+		if err != nil {
+			t.Fatalf("measureUsage(with stat): %v", err)
+		}
+		if uVerified >= 512*mb {
+			t.Fatalf("measureUsage(with sparse stat) = %d, want < 512 MiB", uVerified)
+		}
+	})
+}
+
+func TestHostPressureCooldownRecheckAfterFreshRead(t *testing.T) {
+	const hostTotal = 16 * gb
+
+	t.Run("96pct to 92pct inside cooldown does not kill second victim", func(t *testing.T) {
+		o := New(nil, Opts{
+			HostThresholdPct:    90, // emergency = 95%
+			HostMinSandboxBytes: 256 * mb,
+			KillCooldown:        200 * time.Millisecond,
+		})
+		sandboxUsed := uint64(700 * mb)
+		hostInfo := makeHostMemInfo(hostTotal, hostTotal*96/100)
+		procs := []ProcessInfo{
+			{PID: 42, Comm: "hog1", RSSBytes: 400 * mb},
+			{PID: 43, Comm: "hog2", RSSBytes: 300 * mb},
+		}
+		var (
+			hostReads int
+			killed    []kernel.ThreadID
+		)
+		o.measureUsageFn = func() (uint64, error) { return sandboxUsed, nil }
+		o.measureHostFn = func() (HostMemInfo, error) {
+			hostReads++
+			return hostInfo, nil
+		}
+		o.snapshotProcsFn = func() []ProcessInfo {
+			out := make([]ProcessInfo, len(procs))
+			copy(out, procs)
+			return out
+		}
+		o.killVictimFn = func(p ProcessInfo) error {
+			killed = append(killed, p.PID)
+			return nil
+		}
+		o.tryEvictFn = func() bool { return false }
+		o.isPausedFn = func() bool { return false }
+
+		now := time.Unix(8000, 0)
+		// First kill at 96% (emergency).
+		o.step(now)
+		if len(killed) != 1 || killed[0] != 42 || hostReads != 1 {
+			t.Fatalf("after first kill: killed=%v hostReads=%d, want [42] and 1", killed, hostReads)
+		}
+
+		// After 50 ms (inside 200 ms cooldown and 250 ms hostReadInterval),
+		// sandbox rises from 700 -> 716 MiB while host falls to 92% (< 95% emergency).
+		sandboxUsed = 716 * mb
+		hostInfo = makeHostMemInfo(hostTotal, hostTotal*92/100)
+		o.step(now.Add(50 * time.Millisecond))
+		if hostReads != 2 {
+			t.Fatalf("hostReads = %d, want 2 (fresh host re-read before cooldown bypass)", hostReads)
+		}
+		if len(killed) != 1 {
+			t.Fatalf("killed = %v when fresh host sample dropped 96pct->92pct inside cooldown, want only [42]", killed)
+		}
+	})
+
+	t.Run("96pct to 98pct inside cooldown still allows escalation", func(t *testing.T) {
+		o := New(nil, Opts{
+			HostThresholdPct:    90, // emergency = 95%
+			HostMinSandboxBytes: 256 * mb,
+			KillCooldown:        200 * time.Millisecond,
+		})
+		sandboxUsed := uint64(700 * mb)
+		hostInfo := makeHostMemInfo(hostTotal, hostTotal*96/100)
+		procs := []ProcessInfo{
+			{PID: 42, Comm: "hog1", RSSBytes: 400 * mb},
+			{PID: 43, Comm: "hog2", RSSBytes: 300 * mb},
+		}
+		var (
+			hostReads int
+			killed    []kernel.ThreadID
+		)
+		o.measureUsageFn = func() (uint64, error) { return sandboxUsed, nil }
+		o.measureHostFn = func() (HostMemInfo, error) {
+			hostReads++
+			return hostInfo, nil
+		}
+		o.snapshotProcsFn = func() []ProcessInfo {
+			out := make([]ProcessInfo, len(procs))
+			copy(out, procs)
+			return out
+		}
+		o.killVictimFn = func(p ProcessInfo) error {
+			killed = append(killed, p.PID)
+			return nil
+		}
+		o.tryEvictFn = func() bool { return false }
+		o.isPausedFn = func() bool { return false }
+
+		now := time.Unix(8100, 0)
+		o.step(now)
+		if len(killed) != 1 || killed[0] != 42 {
+			t.Fatalf("after first kill: killed=%v, want [42]", killed)
+		}
+
+		// After 50 ms inside cooldown, sandbox rises 700 -> 716 MiB and host
+		// climbs 96% -> 98% (still emergency and above lastKillHostUsage).
+		sandboxUsed = 716 * mb
+		hostInfo = makeHostMemInfo(hostTotal, hostTotal*98/100)
+		o.step(now.Add(50 * time.Millisecond))
+		if hostReads != 2 {
+			t.Fatalf("hostReads = %d, want 2", hostReads)
+		}
+		if len(killed) != 2 || killed[1] != 43 {
+			t.Fatalf("killed = %v for 96pct->98pct escalation inside cooldown, want [42 43]", killed)
+		}
+	})
+}
+
+func TestProtectedBetweenSnapshotAndDeliverySkipsKillMetricAndCooldown(t *testing.T) {
+	o := New(nil, Opts{
+		MemoryLimitBytes: 1000 * mb,
+		ThresholdPct:     85,
+		KillCooldown:     200 * time.Millisecond,
+	})
+	var (
+		protectedAfterSnapshot bool
+		delivered              []kernel.ThreadID
+	)
+	procs := []ProcessInfo{
+		{PID: 10, Comm: "self-protecting", RSSBytes: 600 * mb, OOMScoreAdj: 0},
+		{PID: 20, Comm: "other-worker", RSSBytes: 300 * mb, OOMScoreAdj: 0},
+	}
+	o.measureUsageFn = func() (uint64, error) { return 900 * mb, nil }
+	o.snapshotProcsFn = func() []ProcessInfo {
+		out := make([]ProcessInfo, len(procs))
+		copy(out, procs)
+		// Simulate pid 10 writing -1000 to /proc/self/oom_score_adj right
+		// after the process snapshot is taken.
+		protectedAfterSnapshot = true
+		return out
+	}
+	o.killVictimFn = func(p ProcessInfo) error {
+		if p.PID == 10 && protectedAfterSnapshot {
+			return kernel.ErrOOMVictimProtected
+		}
+		delivered = append(delivered, p.PID)
+		return nil
+	}
+	o.tryEvictFn = func() bool { return false }
+	o.isPausedFn = func() bool { return false }
+
+	killsBefore := killsMetric.Value()
+	now := time.Unix(8200, 0)
+	o.step(now)
+
+	if len(delivered) != 0 {
+		t.Fatalf("delivered = %v, want no signal sent when victim became protected", delivered)
+	}
+	if got := killsMetric.Value(); got != killsBefore {
+		t.Fatalf("killsMetric changed from %d to %d despite skipped protected victim", killsBefore, got)
+	}
+	if !o.lastKillTime.IsZero() || len(o.killedVictims) != 0 {
+		t.Fatalf("cooldown started despite skipped kill: lastKillTime=%v killedVictims=%v", o.lastKillTime, o.killedVictims)
+	}
+
+	// Next step 10 ms later (well within 200 ms cooldown if one had started)
+	// reflects pid 10 as protected and immediately kills pid 20.
+	procs[0].OOMScoreAdj = OOMScoreAdjMin
+	o.step(now.Add(10 * time.Millisecond))
+	if len(delivered) != 1 || delivered[0] != 20 {
+		t.Fatalf("delivered = %v on immediate follow-up step, want [20] (no stale cooldown)", delivered)
+	}
+	if got := killsMetric.Value(); got != killsBefore+1 {
+		t.Fatalf("killsMetric = %d, want %d", got, killsBefore+1)
+	}
+}
+
+func TestUpdateMemoryLimitRefreshesThresholdsAndPgallocCallback(t *testing.T) {
+	memFD, err := memutil.CreateMemFD("oom-update-limit-test", 0)
+	if err != nil {
+		t.Fatalf("CreateMemFD: %v", err)
+	}
+	memFile := os.NewFile(uintptr(memFD), "oom-update-limit-test")
+	mf, err := pgalloc.NewMemoryFile(memFile, pgalloc.MemoryFileOpts{DisableMemoryAccounting: true})
+	if err != nil {
+		memFile.Close()
+		t.Fatalf("NewMemoryFile: %v", err)
+	}
+	defer mf.Destroy()
+
+	k := &kernel.Kernel{}
+	k.SetMemoryFile(mf)
+
+	// Start with 2 GiB limit at 90%.
+	o := New(k, Opts{
+		MemoryLimitBytes: 2 * gb,
+		ThresholdPct:     90,
+		CheckInterval:    time.Hour, // disable ticker noise so pressureCh drives wakeups
+		KillCooldown:     200 * time.Millisecond,
+	})
+	var (
+		currentUsage atomic.Uint64
+		killedCount  atomic.Int32
+		wakeCh       = make(chan struct{}, 8)
+	)
+	currentUsage.Store(200 * mb)
+	o.measureUsageFn = func() (uint64, error) {
+		select {
+		case wakeCh <- struct{}{}:
+		default:
+		}
+		return currentUsage.Load(), nil
+	}
+	o.snapshotProcsFn = func() []ProcessInfo {
+		return []ProcessInfo{{PID: 50, Comm: "worker", RSSBytes: 500 * mb}}
+	}
+	o.killVictimFn = func(ProcessInfo) error {
+		killedCount.Add(1)
+		return nil
+	}
+	o.tryEvictFn = func() bool { return false }
+	o.isPausedFn = func() bool { return false }
+
+	o.Start()
+	defer o.Close()
+
+	// 1. Verify initial 2 GiB @ 90% thresholds.
+	wantThresh2G, wantEmerg2G, wantMF2G := ComputeThresholds(2*gb, 90)
+	gotLim, gotThresh, gotEmerg, gotMF := o.Thresholds()
+	if gotLim != 2*gb || gotThresh != wantThresh2G || gotEmerg != wantEmerg2G || gotMF != wantMF2G {
+		t.Fatalf("initial Thresholds() = (%d, %d, %d, %d), want (%d, %d, %d, %d)",
+			gotLim, gotThresh, gotEmerg, gotMF, 2*gb, wantThresh2G, wantEmerg2G, wantMF2G)
+	}
+
+	// 2. Raise limit 2 GiB -> 4 GiB: usage at 2.0 GiB (above old 1.8 GiB) must NOT kill.
+	o.UpdateMemoryLimit(4 * gb)
+	wantThresh4G, wantEmerg4G, wantMF4G := ComputeThresholds(4*gb, 90)
+	gotLim, gotThresh, gotEmerg, gotMF = o.Thresholds()
+	if gotLim != 4*gb || gotThresh != wantThresh4G || gotEmerg != wantEmerg4G || gotMF != wantMF4G {
+		t.Fatalf("raised Thresholds() = (%d, %d, %d, %d), want (%d, %d, %d, %d)",
+			gotLim, gotThresh, gotEmerg, gotMF, 4*gb, wantThresh4G, wantEmerg4G, wantMF4G)
+	}
+	o.Stop()
+	currentUsage.Store(2 * gb)
+	o.step(time.Unix(9000, 0))
+	if killedCount.Load() != 0 {
+		t.Fatalf("killedCount = %d at 2 GiB under raised 4 GiB limit, want 0", killedCount.Load())
+	}
+
+	// 3. Lower limit 4 GiB -> 1 GiB (90% threshold = ~921 MiB): usage at 950 MiB must kill.
+	o.UpdateMemoryLimit(1 * gb)
+	wantThresh1G, wantEmerg1G, wantMF1G := ComputeThresholds(1*gb, 90)
+	gotLim, gotThresh, gotEmerg, gotMF = o.Thresholds()
+	if gotLim != 1*gb || gotThresh != wantThresh1G || gotEmerg != wantEmerg1G || gotMF != wantMF1G {
+		t.Fatalf("lowered Thresholds() = (%d, %d, %d, %d), want (%d, %d, %d, %d)",
+			gotLim, gotThresh, gotEmerg, gotMF, 1*gb, wantThresh1G, wantEmerg1G, wantMF1G)
+	}
+	currentUsage.Store(950 * mb)
+	o.step(time.Unix(9001, 0))
+	if killedCount.Load() != 1 {
+		t.Fatalf("killedCount = %d at 950 MiB under lowered 1 GiB limit, want 1", killedCount.Load())
+	}
+
+	// 4. Verify live UpdateMemoryLimit refreshes the pgalloc.MemoryFile callback
+	// threshold: lowering the limit to 64 KiB sets mfTriggerThreshold <= 64 KiB,
+	// so allocating 64 KiB in mf must trigger the pressure wakeup immediately.
+	currentUsage.Store(0)
+	o.Start()
+	o.UpdateMemoryLimit(64 * 1024)
+	// Drain any wakeup from UpdateMemoryLimit itself.
+	time.Sleep(20 * time.Millisecond)
+	for {
+		select {
+		case <-wakeCh:
+		default:
+			goto drained
+		}
+	}
+drained:
+	fr, err := mf.Allocate(64*1024, pgalloc.AllocOpts{Mode: pgalloc.AllocateUncommitted})
+	if err != nil {
+		t.Fatalf("mf.Allocate failed: %v", err)
+	}
+	defer mf.DecRef(fr)
+
+	select {
+	case <-wakeCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("pgalloc pressure callback did not fire after lowering memory limit to 64 KiB")
+	}
+
+	// 5. Removing limit (0) with no host-pressure disables monitoring cleanly.
+	o.UpdateMemoryLimit(0)
+	if o.Running() {
+		t.Fatalf("OOMKiller still running after UpdateMemoryLimit(0) with host-pressure disabled")
+	}
 }

@@ -446,6 +446,24 @@ func (tg *ThreadGroup) SendSignal(info *linux.SignalInfo) error {
 	return tg.leader.sendSignalLocked(info, true /* group */)
 }
 
+// SendSignalIfOOMKillable sends info to tg if and only if tg's current
+// oom_score_adj is strictly greater than protectedAdj while holding tg's
+// signal mutex. Returns ErrOOMVictimProtected without queuing any signal if
+// tg is protected.
+//
+// +checklocksexclude:tg.pidns.owner.mu
+// +checklocksexclude:tg.signalHandlers.mu
+func (tg *ThreadGroup) SendSignalIfOOMKillable(info *linux.SignalInfo, protectedAdj int32) error {
+	tg.pidns.owner.mu.RLock()
+	defer tg.pidns.owner.mu.RUnlock()
+	tg.signalHandlers.mu.Lock()
+	defer tg.signalHandlers.mu.Unlock()
+	if tg.oomScoreAdj.Load() <= protectedAdj {
+		return ErrOOMVictimProtected
+	}
+	return tg.leader.sendSignalLocked(info, true /* group */)
+}
+
 // +checklocks:t.tg.signalHandlers.mu
 func (t *Task) sendSignalLocked(info *linux.SignalInfo, group bool) error {
 	return t.sendSignalTimerLocked(info, group, nil)

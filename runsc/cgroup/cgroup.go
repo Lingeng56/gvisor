@@ -808,6 +808,18 @@ func (c *cgroupV1) NumCPU() (int, error) {
 	return countCpuset(strings.TrimSpace(cpuset))
 }
 
+// IsFiniteMemoryLimit reports whether limit (as returned by Cgroup.MemoryLimit)
+// represents an explicit finite cgroup memory limit rather than an unlimited
+// sentinel (0, math.MaxUint64 in cgroup v2 when both leaf and parent are "max",
+// or PAGE_COUNTER_MAX*PAGE_SIZE in cgroup v1).
+func IsFiniteMemoryLimit(limit uint64) bool {
+	// Cgroup v1 reports unlimited memory.limit_in_bytes as
+	// PAGE_COUNTER_MAX * PAGE_SIZE (~2^63, e.g. 9223372036854771712 on 4 KiB
+	// pages). Cgroup v2 returns math.MaxUint64 when unlimited.
+	const unlimitedThreshold = uint64(1) << 62
+	return limit > 0 && limit < unlimitedThreshold
+}
+
 // MemoryLimit returns the memory limit.
 func (c *cgroupV1) MemoryLimit() (uint64, error) {
 	path := c.MakePath("memory")

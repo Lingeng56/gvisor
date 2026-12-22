@@ -232,6 +232,10 @@ type Loader struct {
 
 	oomKiller *oomkiller.OOMKiller
 
+	// sandboxMemLimit is the explicit finite host cgroup memory limit in bytes
+	// for this sandbox, or 0 if unlimited. Protected by mu.
+	sandboxMemLimit uint64
+
 	// stopSignalForwarding disables forwarding of signals to the sandboxed
 	// container. It should be called when a sandbox is destroyed.
 	stopSignalForwarding func()
@@ -488,6 +492,11 @@ type Args struct {
 	// protection is enabled. The Loader takes ownership of it and closes it on
 	// Destroy or on New error. nil if unset.
 	HostMeminfoFD *fd.FD
+	// CgroupMemstatFD is an optional pre-opened read-only FD for the sandbox's
+	// host cgroup memory.stat file used by the guest OOM killer to verify
+	// actual host-resident mapped memory. The Loader takes ownership of it and
+	// closes it on Destroy or on New error. nil if unset.
+	CgroupMemstatFD *fd.FD
 	// Device is an optional argument that is passed to the platform. The Loader
 	// takes ownership of this file and may close it at any time.
 	Device *fd.FD
@@ -521,6 +530,9 @@ type Args struct {
 	// TotalMem is the initial amount of total memory to report back to the
 	// container.
 	TotalMem uint64
+	// SandboxMemLimit is the explicit finite cgroup memory limit in bytes for
+	// the sandbox, or 0 if unlimited.
+	SandboxMemLimit uint64
 	// TotalHostMem is the total memory reported by host /proc/meminfo.
 	TotalHostMem uint64
 	// UserLogFD is the file descriptor to write user logs to.
@@ -650,15 +662,21 @@ func shouldEnableClockMonotonicRaw(spec *specs.Spec, conf *config.Config) bool {
 // New initializes a new kernel loader configured by spec.
 // New also handles setting up a kernel for restoring a container.
 func New(args Args) (*Loader, error) {
-	// Ensure HostMeminfoFD is closed cleanly on any early error path before
-	// Loader is returned to the caller.
+	// Ensure HostMeminfoFD and CgroupMemstatFD are closed cleanly on any early
+	// error path before Loader is returned to the caller.
 	hostMeminfoFD := args.HostMeminfoFD
+	cgroupMemstatFD := args.CgroupMemstatFD
 	var createdOOMKiller *oomkiller.OOMKiller
 	oomCU := cleanup.Make(func() {
 		if createdOOMKiller != nil {
 			createdOOMKiller.Close()
-		} else if hostMeminfoFD != nil {
-			_ = hostMeminfoFD.Close()
+		} else {
+			if hostMeminfoFD != nil {
+				_ = hostMeminfoFD.Close()
+			}
+			if cgroupMemstatFD != nil {
+				_ = cgroupMemstatFD.Close()
+			}
 		}
 	})
 	defer oomCU.Clean()
@@ -979,8 +997,10 @@ func New(args Args) (*Loader, error) {
 		return nil, fmt.Errorf("setting watchdog action: %w", err)
 	}
 	l.watchdog = watchdog.New(l.k, dogOpts)
-	l.oomKiller = newOOMKiller(l.k, args.Conf, hostMeminfoFD)
+	l.sandboxMemLimit = args.SandboxMemLimit
+	l.oomKiller = newOOMKiller(l.k, args.Conf, l.sandboxMemLimit, hostMeminfoFD, cgroupMemstatFD)
 	hostMeminfoFD = nil
+	cgroupMemstatFD = nil
 	createdOOMKiller = l.oomKiller
 
 	// Populate the default limit set: it needs getrlimit(2), which the seccomp
@@ -1165,8 +1185,11 @@ func (l *Loader) Destroy() {
 	if l.stopSignalForwarding != nil {
 		l.stopSignalForwarding()
 	}
-	if l.oomKiller != nil {
-		l.oomKiller.Close()
+	l.mu.Lock()
+	oom := l.oomKiller
+	l.mu.Unlock()
+	if oom != nil {
+		oom.Close()
 	}
 	l.watchdog.Stop()
 
@@ -1311,11 +1334,10 @@ func createMemoryFile(appHugePages bool, hostTHP HostTHP) (*pgalloc.MemoryFile, 
 	return mf, nil
 }
 
-func newOOMKiller(k *kernel.Kernel, conf *config.Config, hostMeminfoFD *fd.FD) *oomkiller.OOMKiller {
+func newOOMKiller(k *kernel.Kernel, conf *config.Config, sandboxMemLimit uint64, hostMeminfoFD, cgroupMemstatFD *fd.FD) *oomkiller.OOMKiller {
 	sandboxThresholdPct := conf.GuestOOMThresholdPct
-	if sandboxThresholdPct > 0 && usage.MaximumTotalMemoryBytes == 0 {
-		log.Warningf("Guest OOM sandbox-limit protection requested (--guest-oom-threshold-pct=%d), but sandbox has no memory limit; disabling sandbox-limit OOM trigger", sandboxThresholdPct)
-		sandboxThresholdPct = 0
+	if sandboxThresholdPct > 0 && sandboxMemLimit == 0 {
+		log.Warningf("Guest OOM sandbox-limit protection requested (--guest-oom-threshold-pct=%d), but sandbox has no finite memory limit; sandbox-limit OOM trigger is inactive until a finite limit is set", sandboxThresholdPct)
 	}
 
 	hostThresholdPct := conf.GuestOOMHostThresholdPct
@@ -1327,6 +1349,9 @@ func newOOMKiller(k *kernel.Kernel, conf *config.Config, hostMeminfoFD *fd.FD) *
 	if sandboxThresholdPct <= 0 && hostThresholdPct <= 0 {
 		if hostMeminfoFD != nil {
 			_ = hostMeminfoFD.Close()
+		}
+		if cgroupMemstatFD != nil {
+			_ = cgroupMemstatFD.Close()
 		}
 		return nil
 	}
@@ -1341,12 +1366,31 @@ func newOOMKiller(k *kernel.Kernel, conf *config.Config, hostMeminfoFD *fd.FD) *
 		hostMinSandboxBytes = uint64(conf.GuestOOMHostMinSandboxMB) << 20
 	}
 	return oomkiller.New(k, oomkiller.Opts{
-		MemoryLimitBytes:    usage.MaximumTotalMemoryBytes,
+		MemoryLimitBytes:    sandboxMemLimit,
 		ThresholdPct:        sandboxThresholdPct,
 		HostThresholdPct:    hostThresholdPct,
 		HostMinSandboxBytes: hostMinSandboxBytes,
 		HostMeminfoFD:       hostMeminfoFD,
+		CgroupMemstatFD:     cgroupMemstatFD,
 	})
+}
+
+// updateMemoryLimit refreshes the sandbox's finite memory limit and updates
+// the guest OOM killer thresholds accordingly.
+//
+// +checklocksexclude:l.mu
+func (l *Loader) updateMemoryLimit(limitBytes uint64) {
+	l.mu.Lock()
+	l.sandboxMemLimit = limitBytes
+	oom := l.oomKiller
+	state := l.state
+	l.mu.Unlock()
+	if oom != nil {
+		oom.UpdateMemoryLimit(limitBytes)
+		if state == started || state == restored {
+			oom.Start()
+		}
+	}
 }
 
 // installSeccompFilters installs sandbox seccomp filters with the host.

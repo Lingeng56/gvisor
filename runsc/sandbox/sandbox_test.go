@@ -16,13 +16,15 @@ package sandbox
 
 import (
 	"errors"
-	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
-	"strings"
+	"sync"
 	"testing"
 
+	controlserver "gvisor.dev/gvisor/pkg/control/server"
+	"gvisor.dev/gvisor/runsc/boot"
 	"gvisor.dev/gvisor/runsc/cgroup"
 )
 
@@ -94,10 +96,12 @@ func TestGetGCSURIFromImagePath(t *testing.T) {
 
 type fakeCgroup struct {
 	cgroup.Cgroup
-	numCPU    int
-	numCPUErr error
-	cpuQuota  int64
-	cpuPeriod int64
+	numCPU      int
+	numCPUErr   error
+	cpuQuota    int64
+	cpuPeriod   int64
+	memLimit    uint64
+	memLimitErr error
 }
 
 func (f *fakeCgroup) NumCPU() (int, error) {
@@ -110,6 +114,10 @@ func (f *fakeCgroup) CPUQuota() (int64, error) {
 
 func (f *fakeCgroup) CPUPeriod() (int64, error) {
 	return f.cpuPeriod, nil
+}
+
+func (f *fakeCgroup) MemoryLimit() (uint64, error) {
+	return f.memLimit, f.memLimitErr
 }
 
 func TestCalculateCPUNum(t *testing.T) {
@@ -178,5 +186,124 @@ func TestCalculateCPUNum(t *testing.T) {
 				t.Errorf("calculateCPUNum() got cpuPeriod = %d, want %d", gotPeriod, tc.cpuPeriod)
 			}
 		})
+	}
+}
+
+func TestResolveMemoryLimits(t *testing.T) {
+	const hostMem = 16 << 30 // 16 GiB
+
+	t.Run("no cgroup reports host RAM to guest but zero finite sandbox limit", func(t *testing.T) {
+		totalMem, sandboxLimit, err := resolveMemoryLimits(nil, hostMem)
+		if err != nil {
+			t.Fatalf("resolveMemoryLimits(nil): %v", err)
+		}
+		if totalMem != hostMem {
+			t.Errorf("totalMem = %d, want %d", totalMem, hostMem)
+		}
+		if sandboxLimit != 0 {
+			t.Errorf("sandboxLimit = %d, want 0 (unlimited)", sandboxLimit)
+		}
+	})
+
+	t.Run("cgroup v2 max limit reports host RAM to guest but zero finite sandbox limit", func(t *testing.T) {
+		// When both leaf and parent memory.max are "max", cgroupV2.MemoryLimit
+		// returns math.MaxUint64.
+		cg := &fakeCgroup{memLimit: math.MaxUint64}
+		totalMem, sandboxLimit, err := resolveMemoryLimits(cg, hostMem)
+		if err != nil {
+			t.Fatalf("resolveMemoryLimits(v2 max): %v", err)
+		}
+		if totalMem != hostMem {
+			t.Errorf("totalMem = %d, want %d", totalMem, hostMem)
+		}
+		if sandboxLimit != 0 {
+			t.Errorf("sandboxLimit = %d, want 0 (unlimited)", sandboxLimit)
+		}
+	})
+
+	t.Run("cgroup v1 unlimited sentinel reports zero finite sandbox limit", func(t *testing.T) {
+		const v1Unlimited = uint64(9223372036854771712) // PAGE_COUNTER_MAX * 4096
+		cg := &fakeCgroup{memLimit: v1Unlimited}
+		totalMem, sandboxLimit, err := resolveMemoryLimits(cg, hostMem)
+		if err != nil {
+			t.Fatalf("resolveMemoryLimits(v1 unlimited): %v", err)
+		}
+		if totalMem != hostMem {
+			t.Errorf("totalMem = %d, want %d", totalMem, hostMem)
+		}
+		if sandboxLimit != 0 {
+			t.Errorf("sandboxLimit = %d, want 0 (unlimited)", sandboxLimit)
+		}
+	})
+
+	t.Run("finite cgroup limit sets both totalMem and sandboxLimit", func(t *testing.T) {
+		const limit = 2 << 30
+		cg := &fakeCgroup{memLimit: limit}
+		totalMem, sandboxLimit, err := resolveMemoryLimits(cg, hostMem)
+		if err != nil {
+			t.Fatalf("resolveMemoryLimits(2 GiB): %v", err)
+		}
+		if totalMem != limit {
+			t.Errorf("totalMem = %d, want %d", totalMem, limit)
+		}
+		if sandboxLimit != limit {
+			t.Errorf("sandboxLimit = %d, want %d", sandboxLimit, limit)
+		}
+	})
+}
+
+type fakeUpdateContainerManager struct {
+	mu       sync.Mutex
+	received []uint64
+}
+
+func (cm *fakeUpdateContainerManager) UpdateMemoryLimit(args *boot.UpdateMemoryLimitArgs, _ *struct{}) error {
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+	cm.received = append(cm.received, args.MemoryLimitBytes)
+	return nil
+}
+
+func (cm *fakeUpdateContainerManager) snapshot() []uint64 {
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+	out := make([]uint64, len(cm.received))
+	copy(out, cm.received)
+	return out
+}
+
+func TestUpdateMemoryLimitRPC(t *testing.T) {
+	socketPath := filepath.Join(t.TempDir(), "control.sock")
+	srv, err := controlserver.Create(socketPath)
+	if err != nil {
+		t.Fatalf("controlserver.Create: %v", err)
+	}
+	t.Cleanup(func() { srv.Stop(0) })
+
+	// Register under the expected URPC object name "containerManager".
+	type containerManager struct {
+		*fakeUpdateContainerManager
+	}
+	rec := &fakeUpdateContainerManager{}
+	srv.Register(&containerManager{fakeUpdateContainerManager: rec})
+	if err := srv.StartServing(); err != nil {
+		t.Fatalf("StartServing: %v", err)
+	}
+
+	s := &Sandbox{ID: "test-sb", ControlSocketPath: socketPath}
+	want := []uint64{4 << 30, 1 << 30, 0}
+	for _, lim := range want {
+		if err := s.UpdateMemoryLimit(lim); err != nil {
+			t.Fatalf("UpdateMemoryLimit(%d): %v", lim, err)
+		}
+	}
+	got := rec.snapshot()
+	if len(got) != len(want) {
+		t.Fatalf("received = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("received[%d] = %d, want %d", i, got[i], want[i])
+		}
 	}
 }

@@ -2040,6 +2040,11 @@ func (k *Kernel) maybeForceInitSignal(tg *ThreadGroup, info *linux.SignalInfo) *
 	return &forced
 }
 
+// ErrOOMVictimProtected is returned by SendExternalOOMKillThreadGroup when
+// the target thread group is global init or has oom_score_adj <= protectedAdj
+// at signal delivery time.
+var ErrOOMVictimProtected = errors.New("thread group is protected from OOM kill")
+
 // SendExternalSignalThreadGroup injects a signal into an specific ThreadGroup.
 //
 // This function doesn't skip signals like SendExternalSignal does.
@@ -2051,6 +2056,23 @@ func (k *Kernel) SendExternalSignalThreadGroup(tg *ThreadGroup, info *linux.Sign
 	k.extMu.Lock()
 	defer k.extMu.Unlock()
 	return tg.SendSignal(k.maybeForceInitSignal(tg, info))
+}
+
+// SendExternalOOMKillThreadGroup delivers SIGKILL to tg if and only if tg is
+// not global init and its current oom_score_adj is strictly greater than
+// protectedAdj at signal delivery time. The eligibility check is synchronized
+// with Task.SetOOMScoreAdj under tg's signal mutex.
+//
+// +checklocksexclude:k.extMu
+// +checklocksexclude:tg.pidns.owner.mu
+// +checklocksexclude:tg.signalHandlers.mu
+func (k *Kernel) SendExternalOOMKillThreadGroup(tg *ThreadGroup, protectedAdj int32) error {
+	k.extMu.Lock()
+	defer k.extMu.Unlock()
+	if tg == nil || tg == k.globalInit {
+		return ErrOOMVictimProtected
+	}
+	return tg.SendSignalIfOOMKillable(SignalInfoPriv(linux.SIGKILL), protectedAdj)
 }
 
 // SendExternalSignalProcessGroup sends a signal to all ThreadGroups in the

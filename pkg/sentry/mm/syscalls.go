@@ -1580,6 +1580,26 @@ func (mm *MemoryManager) ResidentSetSize() uint64 {
 	return mm.curRSS
 }
 
+// ResidentSetSizeBreakdown returns mm's resident set size split between bytes
+// backed by mm's MemoryFile (committed anonymous, tmpfs, page-cache, and CoW
+// pages) and bytes backed by external files (such as direct host-FD gofer
+// mappings whose translated ranges may exceed actually-faulted host pages).
+//
+// +checklocksexclude:mm.activeMu
+func (mm *MemoryManager) ResidentSetSizeBreakdown() (memoryFileBytes, externalFileBytes uint64) {
+	mm.activeMu.RLock()
+	defer mm.activeMu.RUnlock()
+	for pseg := mm.pmas.FirstSegment(); pseg.Ok(); pseg = pseg.NextSegment() {
+		length := uint64(pseg.Range().Length())
+		if pseg.ValuePtr().file == mm.mf {
+			memoryFileBytes += length
+		} else {
+			externalFileBytes += length
+		}
+	}
+	return memoryFileBytes, externalFileBytes
+}
+
 // MaxResidentSetSize returns the value advertised as mm's max RSS in bytes.
 //
 // +checklocksexclude:mm.activeMu

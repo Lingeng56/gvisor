@@ -861,6 +861,26 @@ func TestControllerUpdateMemoryLimitRefreshesOOMKiller(t *testing.T) {
 		t.Fatalf("lowered Thresholds() = (%d,%d,%d,%d), want (%d,%d,%d,%d)",
 			gotLim, gotThresh, gotEmerg, gotMF, wantLim, wantThresh, wantEmerg, wantMF)
 	}
+
+	// Updating the memory limit while a checkpoint save is in progress must
+	// refresh thresholds without restarting the stopped OOM killer mid-save.
+	l.mu.Lock()
+	l.saving = true
+	l.mu.Unlock()
+	l.oomKiller.Stop()
+	if err := l.ctrl.manager.UpdateMemoryLimit(&UpdateMemoryLimitArgs{MemoryLimitBytes: 3 << 30}, nil); err != nil {
+		t.Fatalf("UpdateMemoryLimit(3 GiB during save): %v", err)
+	}
+	if l.oomKiller.Running() {
+		t.Fatalf("OOMKiller restarted during active checkpoint save")
+	}
+	gotLim, _, _, _ = l.oomKiller.Thresholds()
+	if gotLim != 3<<30 {
+		t.Fatalf("Thresholds() limit during save = %d, want %d", gotLim, uint64(3<<30))
+	}
+	l.mu.Lock()
+	l.saving = false
+	l.mu.Unlock()
 }
 
 func TestSnapshotProcessesPreservesParentLinksThroughProtectedLauncher(t *testing.T) {

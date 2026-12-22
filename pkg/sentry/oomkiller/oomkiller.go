@@ -450,6 +450,8 @@ type OOMKiller struct {
 	emergencyThreshold uint64
 	// +checklocks:cfgMu
 	mfTriggerThreshold uint64
+	// +checklocks:cfgMu
+	limitGen uint64
 
 	// stop carries stop requests to the monitoring loop. Initialized by New and
 	// reused across Start/Stop cycles; never closed.
@@ -585,9 +587,15 @@ func (o *OOMKiller) hostEnabled() bool {
 //
 // +checklocksexclude:o.cfgMu
 func (o *OOMKiller) Thresholds() (limitBytes, threshold, emergencyThreshold, mfTriggerThreshold uint64) {
+	limitBytes, threshold, emergencyThreshold, mfTriggerThreshold, _ = o.thresholdsWithGen()
+	return limitBytes, threshold, emergencyThreshold, mfTriggerThreshold
+}
+
+// +checklocksexclude:o.cfgMu
+func (o *OOMKiller) thresholdsWithGen() (limitBytes, threshold, emergencyThreshold, mfTriggerThreshold, limitGen uint64) {
 	o.cfgMu.Lock()
 	defer o.cfgMu.Unlock()
-	return o.memoryLimitBytes, o.threshold, o.emergencyThreshold, o.mfTriggerThreshold
+	return o.memoryLimitBytes, o.threshold, o.emergencyThreshold, o.mfTriggerThreshold, o.limitGen
 }
 
 // Running reports whether the monitoring goroutine is currently active.
@@ -676,6 +684,7 @@ func (o *OOMKiller) UpdateMemoryLimit(limitBytes uint64) {
 	o.threshold = threshold
 	o.emergencyThreshold = emergencyThreshold
 	o.mfTriggerThreshold = mfTriggerThreshold
+	o.limitGen++
 	o.cfgMu.Unlock()
 
 	desiredInterval := o.CheckInterval
@@ -710,7 +719,7 @@ func (o *OOMKiller) UpdateMemoryLimit(limitBytes uint64) {
 	}
 
 	o.applyPressureCallbacksLocked(mfTriggerThreshold)
-	if threshold > 0 {
+	if threshold > 0 || o.hostEnabled() {
 		o.notifyPressure()
 	}
 }
@@ -908,7 +917,7 @@ func (o *OOMKiller) shouldEscalateInCooldown(trigger pressureTrigger, emergency 
 //
 // +checklocksexclude:o.cfgMu
 func (o *OOMKiller) step(now time.Time) {
-	limitBytes, threshold, emergencyThreshold, _ := o.Thresholds()
+	limitBytes, threshold, emergencyThreshold, _, startLimitGen := o.thresholdsWithGen()
 	if (threshold == 0 && !o.hostEnabled()) || o.isPausedFn() {
 		return
 	}
@@ -1082,12 +1091,27 @@ func (o *OOMKiller) step(now time.Time) {
 		}
 	}
 
-	// Re-check pause state right before mutating task signal state.
-	if o.isPausedFn() {
+	// Re-check dynamic memory limit generation, active threshold, and pause
+	// state synchronized with SIGKILL delivery under cfgMu so a concurrent
+	// UpdateMemoryLimit invalidates in-flight decisions before any signal is
+	// delivered.
+	o.cfgMu.Lock()
+	if o.limitGen != startLimitGen {
+		o.cfgMu.Unlock()
+		o.lastPressureCheck = time.Time{}
 		return
 	}
-
-	if err := o.killVictimFn(victim); err != nil {
+	if trigger == triggerSandboxLimit && (o.threshold == 0 || used < o.threshold) {
+		o.cfgMu.Unlock()
+		return
+	}
+	if o.isPausedFn() {
+		o.cfgMu.Unlock()
+		return
+	}
+	err = o.killVictimFn(victim)
+	o.cfgMu.Unlock()
+	if err != nil {
 		log.Debugf("Guest OOM killer: failed to SIGKILL pid=%d comm=%q: %v", victim.PID, victim.Comm, err)
 		return
 	}

@@ -236,6 +236,11 @@ type Loader struct {
 	// for this sandbox, or 0 if unlimited. Protected by mu.
 	sandboxMemLimit uint64
 
+	// saving is true while Loader.saveWithOpts is in progress so concurrent
+	// updateMemoryLimit calls do not restart oomKiller mid-checkpoint.
+	// Protected by mu.
+	saving bool
+
 	// stopSignalForwarding disables forwarding of signals to the sandboxed
 	// container. It should be called when a sandbox is destroyed.
 	stopSignalForwarding func()
@@ -1383,13 +1388,14 @@ func (l *Loader) updateMemoryLimit(limitBytes uint64) {
 	l.mu.Lock()
 	l.sandboxMemLimit = limitBytes
 	oom := l.oomKiller
-	state := l.state
 	l.mu.Unlock()
 	if oom != nil {
 		oom.UpdateMemoryLimit(limitBytes)
-		if state == started || state == restored {
+		l.mu.Lock()
+		if !l.saving && l.oomKiller == oom && (l.state == started || l.state == restoringStarted || l.state == restored) {
 			oom.Start()
 		}
+		l.mu.Unlock()
 	}
 }
 

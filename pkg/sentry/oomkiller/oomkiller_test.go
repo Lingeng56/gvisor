@@ -1962,3 +1962,107 @@ drained:
 		t.Fatalf("OOMKiller still running after UpdateMemoryLimit(0) with host-pressure disabled")
 	}
 }
+
+func TestStepConcurrentUpdateMemoryLimitInvalidatesInFlightKill(t *testing.T) {
+	const gb = uint64(1 << 30)
+
+	for _, tc := range []struct {
+		name     string
+		newLimit uint64
+	}{
+		{name: "raise_limit_to_4GiB", newLimit: 4 * gb},
+		{name: "remove_limit_unlimited", newLimit: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			var killed atomic.Int32
+
+			o := New(nil, Opts{
+				MemoryLimitBytes: 2 * gb,
+				ThresholdPct:     90, // 1.8 GiB threshold.
+			})
+			o.measureUsageFn = func() (uint64, error) {
+				return 1900 << 20, nil // ~1.86 GiB > 1.8 GiB threshold.
+			}
+			o.tryEvictFn = func() bool { return false }
+			o.isPausedFn = func() bool { return false }
+			o.snapshotProcsFn = func() []ProcessInfo {
+				close(entered)
+				<-release
+				return []ProcessInfo{
+					{PID: 1, IsGlobalInit: true, RSSBytes: 10 << 20},
+					{PID: 42, Comm: "worker", RSSBytes: 1800 << 20},
+				}
+			}
+			o.killVictimFn = func(ProcessInfo) error {
+				killed.Add(1)
+				return nil
+			}
+
+			stepDone := make(chan struct{})
+			go func() {
+				defer close(stepDone)
+				o.step(time.Unix(10000, 0))
+			}()
+
+			<-entered
+			o.UpdateMemoryLimit(tc.newLimit)
+			close(release)
+			<-stepDone
+
+			if got := killed.Load(); got != 0 {
+				t.Fatalf("killed = %d after concurrent UpdateMemoryLimit(%d), want 0", got, tc.newLimit)
+			}
+		})
+	}
+
+	// Verify UpdateMemoryLimit is synchronized with killVictimFn delivery so
+	// an in-flight kill cannot complete after UpdateMemoryLimit returns.
+	t.Run("synchronized_with_delivery", func(t *testing.T) {
+		killEntered := make(chan struct{})
+		killRelease := make(chan struct{})
+		updateDone := make(chan struct{})
+
+		o := New(nil, Opts{
+			MemoryLimitBytes: 2 * gb,
+			ThresholdPct:     90,
+		})
+		o.measureUsageFn = func() (uint64, error) { return 1900 << 20, nil }
+		o.tryEvictFn = func() bool { return false }
+		o.isPausedFn = func() bool { return false }
+		o.snapshotProcsFn = func() []ProcessInfo {
+			return []ProcessInfo{
+				{PID: 1, IsGlobalInit: true, RSSBytes: 10 << 20},
+				{PID: 42, Comm: "worker", RSSBytes: 1800 << 20},
+			}
+		}
+		o.killVictimFn = func(ProcessInfo) error {
+			close(killEntered)
+			<-killRelease
+			return nil
+		}
+
+		stepDone := make(chan struct{})
+		go func() {
+			defer close(stepDone)
+			o.step(time.Unix(10001, 0))
+		}()
+
+		<-killEntered
+		go func() {
+			defer close(updateDone)
+			o.UpdateMemoryLimit(4 * gb)
+		}()
+
+		select {
+		case <-updateDone:
+			t.Fatalf("UpdateMemoryLimit returned while in-flight kill delivery was still executing")
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		close(killRelease)
+		<-updateDone
+		<-stepDone
+	})
+}

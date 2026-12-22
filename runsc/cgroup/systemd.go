@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -208,6 +209,29 @@ func (c *cgroupSystemd) Update(res *specs.LinuxResources) error {
 		return fmt.Errorf("error setting systemd unit properties: %v", err)
 	}
 	return (&io2{}).set(res, c.MakePath(""))
+}
+
+func (c *cgroupSystemd) restoreRawMemoryLimit(raw string) error {
+	var memMax uint64
+	if raw == maxLimitStr {
+		memMax = math.MaxUint64
+	} else {
+		var err error
+		memMax, err = strconv.ParseUint(raw, 10, 64)
+		if err != nil {
+			return fmt.Errorf("parsing previous systemd memory.max %q: %w", raw, err)
+		}
+	}
+	ctx := context.Background()
+	conn, err := systemdDbus.NewWithContext(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if err := conn.SetUnitPropertiesContext(ctx, c.unitName(), true /* runtime */, newProp("MemoryMax", memMax)); err != nil {
+		return fmt.Errorf("restoring systemd unit MemoryMax: %w", err)
+	}
+	return nil
 }
 
 func (c *cgroupSystemd) unitName() string {

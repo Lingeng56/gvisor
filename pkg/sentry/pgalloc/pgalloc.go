@@ -428,17 +428,6 @@ type MemoryFileOpts struct {
 	// for the restored MemoryFile (e.g. via MemoryFile.LoadFrom() of a
 	// checkpoint whose metadata was saved with ExternalContent).
 	AdoptExistingFile bool
-
-	// PressureThreshold is the allocated byte count in MemoryFile at or above
-	// which OnPressure is invoked during Allocate. A value of 0 disables
-	// pressure notifications.
-	PressureThreshold uint64
-
-	// OnPressure is an optional non-blocking callback invoked (without holding
-	// MemoryFile locks) during Allocate when allocated bytes reach or exceed
-	// PressureThreshold. Callers must not acquire MemoryFile, mm, or kernel
-	// locks inside OnPressure.
-	OnPressure func()
 }
 
 // DelayedEvictionType is the type of MemoryFileOpts.DelayedEviction.
@@ -496,10 +485,6 @@ func NewMemoryFile(file *os.File, opts MemoryFileOpts) (*MemoryFile, error) {
 	f := &MemoryFile{
 		opts: opts,
 		file: file,
-	}
-	if opts.PressureThreshold > 0 && opts.OnPressure != nil {
-		f.pressureThreshold = opts.PressureThreshold
-		f.onPressure = opts.OnPressure
 	}
 	f.initFields()
 

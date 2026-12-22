@@ -583,9 +583,7 @@ func (r *restorer) restore(l *Loader) error {
 	// Change the loader fields to reflect the changes made when restoring.
 	l.watchdog.Stop()
 	l.watchdog = dog
-	l.mu.Lock()
 	l.oomKiller = newOOMKiller(l.k, l.root.conf, l.sandboxMemLimit, hostMeminfoFD, cgroupMemstatFD)
-	l.mu.Unlock()
 	hostMeminfoFD = nil
 	cgroupMemstatFD = nil
 	l.root.procArgs = kernel.CreateProcessArgs{}
@@ -804,20 +802,25 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *control.SaveRe
 	}
 
 	l.mu.Lock()
+	l.saving = true
 	oom := l.oomKiller
 	l.mu.Unlock()
 	if oom != nil {
 		oom.Stop()
-		defer func() {
-			// Restart OOM monitoring if the sandbox is kept running
-			// (Resume=true) or if checkpointing failed before reaching
-			// Kernel.Kill (e.g. a failing pre-save exec hook), leaving the
-			// kernel live.
-			if saveOpts.Resume || (err != nil && !l.k.TaskSet().IsExiting()) {
-				oom.Start()
-			}
-		}()
 	}
+	defer func() {
+		exiting := l.k.TaskSet().IsExiting()
+		l.mu.Lock()
+		l.saving = false
+		// Restart OOM monitoring if the sandbox is kept running
+		// (Resume=true) or if checkpointing failed before reaching
+		// Kernel.Kill (e.g. a failing pre-save exec hook), leaving the
+		// kernel live.
+		if oom != nil && l.oomKiller == oom && (saveOpts.Resume || (err != nil && !exiting)) {
+			oom.Start()
+		}
+		l.mu.Unlock()
+	}()
 
 	state := control.State{
 		Kernel:   l.k,

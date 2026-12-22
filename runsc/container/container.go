@@ -683,26 +683,70 @@ func (c *Container) Update(res *specs.LinuxResources) error {
 		if c.Spec != nil && c.Spec.Linux != nil {
 			prevRes = c.Spec.Linux.Resources
 		}
+		memLimitRequested := hasMemoryLimitUpdate(res)
+		specMemChanged := memoryLimitSpecChanged(prevRes, res)
+		var (
+			prevRawMemLimit     cgroup.RawMemoryLimit
+			prevEffectiveLimit  uint64
+			prevEffectiveErr    error
+			havePrevEffective   bool
+			prevSandboxMemLimit uint64
+		)
+		if memLimitRequested {
+			var err error
+			prevRawMemLimit, err = cgroup.ReadRawMemoryLimit(cg)
+			if err != nil {
+				log.Warningf("Failed to capture previous raw memory limit for container %q: %v", c.ID, err)
+			}
+			prevEffectiveLimit, prevEffectiveErr = cg.MemoryLimit()
+			if prevEffectiveErr == nil {
+				havePrevEffective = true
+				if cgroup.IsFiniteMemoryLimit(prevEffectiveLimit) {
+					prevSandboxMemLimit = prevEffectiveLimit
+				}
+			}
+		}
 		rollbackCgroup := func(origErr error) error {
+			var rollbackErrs []error
 			if err2 := cg.Update(prevRes); err2 != nil {
-				return fmt.Errorf("setting back cgroup configs failed due to error: %v, your state file and actual configs might be inconsistent (original error: %v)", err2, origErr)
+				rollbackErrs = append(rollbackErrs, err2)
+			}
+			if prevRawMemLimit.Valid() {
+				if err2 := cgroup.RestoreRawMemoryLimit(cg, prevRawMemLimit); err2 != nil {
+					rollbackErrs = append(rollbackErrs, err2)
+				}
+			}
+			if len(rollbackErrs) > 0 {
+				return fmt.Errorf("setting back cgroup configs failed due to error: %v, your state file and actual configs might be inconsistent (original error: %v)", errors.Join(rollbackErrs...), origErr)
 			}
 			return origErr
 		}
 		if err := cg.Update(res); err != nil {
 			return rollbackCgroup(err)
 		}
-		if hasMemoryLimitUpdate(res) {
+		if memLimitRequested {
 			memLimit, err := cg.MemoryLimit()
 			if err != nil {
-				return rollbackCgroup(fmt.Errorf("getting updated memory limit from cgroups: %w", err))
-			}
-			var sandboxMemLimit uint64
-			if cgroup.IsFiniteMemoryLimit(memLimit) {
-				sandboxMemLimit = memLimit
-			}
-			if err := c.Sandbox.UpdateMemoryLimit(sandboxMemLimit); err != nil {
-				return rollbackCgroup(fmt.Errorf("updating sandbox memory limit: %w", err))
+				if specMemChanged {
+					return rollbackCgroup(fmt.Errorf("getting updated memory limit from cgroups: %w", err))
+				}
+				log.Warningf("Skipping sandbox memory limit sync for container %q: reading cgroup memory limit failed on unchanged memory spec: %v", c.ID, err)
+			} else {
+				var sandboxMemLimit uint64
+				if cgroup.IsFiniteMemoryLimit(memLimit) {
+					sandboxMemLimit = memLimit
+				}
+				effectiveChanged := !havePrevEffective || sandboxMemLimit != prevSandboxMemLimit
+				if effectiveChanged && (specMemChanged || havePrevEffective) {
+					if err := c.Sandbox.UpdateMemoryLimit(sandboxMemLimit); err != nil {
+						var remoteErr urpc.RemoteError
+						if errors.As(err, &remoteErr) && remoteErr.Message == urpc.ErrUnknownMethod.Error() {
+							log.Warningf("Sandbox %q does not support %s (older sentry); keeping updated host cgroup memory limit", c.Sandbox.ID, boot.ContMgrUpdateMemoryLimit)
+						} else {
+							return rollbackCgroup(fmt.Errorf("updating sandbox memory limit: %w", err))
+						}
+					}
+				}
 			}
 		}
 	}
@@ -729,6 +773,31 @@ func hasMemoryLimitUpdate(res *specs.LinuxResources) bool {
 		}
 	}
 	return false
+}
+
+func memoryLimitSpecChanged(prev, next *specs.LinuxResources) bool {
+	var prevLimit, nextLimit *int64
+	if prev != nil && prev.Memory != nil {
+		prevLimit = prev.Memory.Limit
+	}
+	if next != nil && next.Memory != nil {
+		nextLimit = next.Memory.Limit
+	}
+	if (prevLimit == nil) != (nextLimit == nil) {
+		return true
+	}
+	if prevLimit != nil && *prevLimit != *nextLimit {
+		return true
+	}
+	var prevUnified, nextUnified string
+	var prevHasUnified, nextHasUnified bool
+	if prev != nil && prev.Unified != nil {
+		prevUnified, prevHasUnified = prev.Unified["memory.max"]
+	}
+	if next != nil && next.Unified != nil {
+		nextUnified, nextHasUnified = next.Unified["memory.max"]
+	}
+	return prevHasUnified != nextHasUnified || prevUnified != nextUnified
 }
 
 // Execute runs the specified command in the container. It returns the PID of

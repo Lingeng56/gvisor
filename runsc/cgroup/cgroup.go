@@ -820,6 +820,77 @@ func IsFiniteMemoryLimit(limit uint64) bool {
 	return limit > 0 && limit < unlimitedThreshold
 }
 
+// RawMemoryLimit captures a cgroup's raw leaf memory limit value prior to
+// Update so a failed update can restore the exact pre-update kernel limit even
+// when the previous OCI spec left Memory.Limit unset (causing Cgroup.Update to
+// skip writing memory.max or memory.limit_in_bytes).
+type RawMemoryLimit struct {
+	valid bool
+	raw   string
+}
+
+// Valid reports whether a raw leaf memory limit was captured.
+func (r RawMemoryLimit) Valid() bool {
+	return r.valid
+}
+
+// ReadRawMemoryLimit captures the raw leaf memory limit configured directly on
+// cg (without falling back to a parent cgroup). If the memory controller is
+// unavailable or not owned by cg, it returns an invalid RawMemoryLimit and nil
+// error.
+func ReadRawMemoryLimit(cg Cgroup) (RawMemoryLimit, error) {
+	switch c := cg.(type) {
+	case *cgroupSystemd, *cgroupV2:
+		raw, err := getMemoryLimit(cg.MakePath(""))
+		if err != nil {
+			if os.IsNotExist(err) {
+				return RawMemoryLimit{}, nil
+			}
+			return RawMemoryLimit{}, err
+		}
+		return RawMemoryLimit{valid: true, raw: raw}, nil
+	case *cgroupV1:
+		if !c.Own["memory"] {
+			return RawMemoryLimit{}, nil
+		}
+		raw, err := getValue(c.MakePath("memory"), "memory.limit_in_bytes")
+		if err != nil {
+			if os.IsNotExist(err) {
+				return RawMemoryLimit{}, nil
+			}
+			return RawMemoryLimit{}, err
+		}
+		return RawMemoryLimit{valid: true, raw: strings.TrimSpace(raw)}, nil
+	default:
+		return RawMemoryLimit{}, nil
+	}
+}
+
+// RestoreRawMemoryLimit explicitly writes back a previously captured leaf
+// memory limit to cg.
+func RestoreRawMemoryLimit(cg Cgroup, saved RawMemoryLimit) error {
+	if !saved.valid {
+		return nil
+	}
+	switch c := cg.(type) {
+	case *cgroupSystemd:
+		return c.restoreRawMemoryLimit(saved.raw)
+	case *cgroupV2:
+		return setValue(c.MakePath(""), memoryLimitCgroup, saved.raw)
+	case *cgroupV1:
+		if !c.Own["memory"] {
+			return nil
+		}
+		val := saved.raw
+		if v, err := strconv.ParseUint(saved.raw, 10, 64); err == nil && !IsFiniteMemoryLimit(v) {
+			val = "-1"
+		}
+		return setValue(c.MakePath("memory"), "memory.limit_in_bytes", val)
+	default:
+		return nil
+	}
+}
+
 // MemoryLimit returns the memory limit.
 func (c *cgroupV1) MemoryLimit() (uint64, error) {
 	path := c.MakePath("memory")

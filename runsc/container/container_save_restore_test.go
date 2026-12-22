@@ -386,6 +386,33 @@ func TestCheckpointRestore(t *testing.T) {
 	}
 }
 
+// TestCheckpointRestoreGuestOOM verifies that checkpoint and restore complete
+// without deadlocking and the restored workload continues making progress with
+// guest OOM protection both disabled and enabled.
+func TestCheckpointRestoreGuestOOM(t *testing.T) {
+	for name, conf := range configs(t, true /* noOverlay */) {
+		t.Run(name, func(t *testing.T) {
+			for _, tc := range []struct {
+				name             string
+				thresholdPct     int
+				hostThresholdPct int
+			}{
+				{name: "disabled", thresholdPct: 0, hostThresholdPct: 0},
+				{name: "enabled", thresholdPct: 90, hostThresholdPct: 99},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					testConf := *conf
+					testConf.GuestOOMThresholdPct = tc.thresholdPct
+					testConf.GuestOOMHostThresholdPct = tc.hostThresholdPct
+					testCheckpointRestore(t, &testConf, statefile.CompressionLevelNone, func(script string) *specs.Spec {
+						return testutil.NewSpecWithArgs("bash", "-c", script)
+					})
+				})
+			}
+		})
+	}
+}
+
 // TestCheckpointRestoreHostname verifies that hostname is updated on restore
 // if it was not changed inside the container, and is NOT updated if it was changed.
 func TestCheckpointRestoreHostname(t *testing.T) {

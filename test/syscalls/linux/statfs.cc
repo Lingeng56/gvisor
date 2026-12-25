@@ -54,6 +54,17 @@ TEST(StatfsTest, TempPath) {
   EXPECT_GT(st.f_namelen, 0);
 }
 
+// TEST_TMPDIR has its own tmpfs even when the root mount uses overlayfs.
+TEST(StatfsTest, OverlayRootInodes) {
+  SKIP_IF(GvisorPlatform() == Platform::kNative);
+  struct statfs st;
+  ASSERT_THAT(statfs("/", &st), SyscallSucceeds());
+  SKIP_IF(st.f_type != OVERLAYFS_SUPER_MAGIC);
+  EXPECT_GT(st.f_files, 0);
+  EXPECT_GT(st.f_ffree, 0);
+  EXPECT_LE(st.f_ffree, st.f_files);
+}
+
 TEST(StatfsTest, InternalDevShm) {
   struct statfs st;
   EXPECT_THAT(statfs("/dev/shm", &st), SyscallSucceeds());

@@ -471,6 +471,7 @@ func TestStatFSInodes(t *testing.T) {
 			if err := vfsObj.Init(ctx); err != nil {
 				t.Fatalf("VFS init: %v", err)
 			}
+			defer vfsObj.Release(ctx)
 			vfsObj.MustRegisterFilesystemType("tmpfs", FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{
 				AllowUserMount: true,
 			})
@@ -528,6 +529,7 @@ func TestInodeLimitEnforcementAndAccounting(t *testing.T) {
 		if err := vfsObj.Init(ctx); err != nil {
 			t.Fatalf("VFS init: %v", err)
 		}
+		defer vfsObj.Release(ctx)
 		vfsObj.MustRegisterFilesystemType("tmpfs", FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{
 			AllowUserMount: true,
 		})
@@ -602,6 +604,7 @@ func TestInodeLimitEnforcementAndAccounting(t *testing.T) {
 		if err := vfsObj.Init(ctx); err != nil {
 			t.Fatalf("VFS init: %v", err)
 		}
+		defer vfsObj.Release(ctx)
 		vfsObj.MustRegisterFilesystemType("tmpfs", FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{
 			AllowUserMount: true,
 		})
@@ -644,6 +647,7 @@ func TestInodeLimitEnforcementAndAccounting(t *testing.T) {
 		if err := vfsObj.Init(ctx); err != nil {
 			t.Fatalf("VFS init: %v", err)
 		}
+		defer vfsObj.Release(ctx)
 		vfsObj.MustRegisterFilesystemType("tmpfs", FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{
 			AllowUserMount: true,
 		})
